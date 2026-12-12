@@ -1,0 +1,484 @@
+mod api;
+mod config;
+mod daemon;
+mod ipc;
+mod kernel;
+mod proxy;
+mod veee_kernel;
+
+use anyhow::{anyhow, bail, Context, Result};
+use api::{Api, Line, Node};
+use base64::Engine;
+use clap::{Parser, Subcommand};
+use config::Config;
+use kernel::build_config;
+
+#[derive(Parser)]
+#[command(
+    name = "veee",
+    version = env!("VEEE_VERSION"),
+    about = "Veee 代理命令行客户端（后台服务模式）",
+    disable_version_flag = true
+)]
+struct Cli {
+    /// 打印版本号
+    #[arg(short = 'v', long = "version", action = clap::ArgAction::Version, help = "打印版本号")]
+    version: Option<bool>,
+    /// 兼容大写 -V
+    #[arg(short = 'V', action = clap::ArgAction::Version, hide = true)]
+    version_upper: Option<bool>,
+    /// 覆盖 API 地址（默认 https://cdn.kisslucky.com:9527）
+    #[arg(long, global = true, env = "VEEE_BASE")]
+    base: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 连接线路（自动启动后台服务，关闭窗口不会断开）
+    #[command(visible_aliases = ["c", "up"])]
+    Connect {
+        /// 线路 ID 或名称关键词
+        #[arg(short, long)]
+        line: Option<String>,
+        /// 本地 HTTP 代理端口（SOCKS 用 port+1）
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// 分流模式：smart（默认，按官方规则）/ global
+        #[arg(long, default_value = "smart")]
+        mode: String,
+    },
+    /// 断开连接并恢复系统代理（后台服务继续运行）
+    #[command(visible_aliases = ["d", "down"])]
+    Disconnect,
+    /// 查看后台服务与连接状态
+    #[command(visible_aliases = ["s", "st"])]
+    Status,
+    /// 启动后台服务（安装到 launchd，开机自启）
+    #[command(visible_aliases = ["on", "serve"])]
+    Start,
+    /// 停止后台服务并恢复系统代理
+    #[command(visible_aliases = ["off", "halt"])]
+    Stop,
+    /// 退出登录（断开连接并清除本地 token）
+    #[command(visible_aliases = ["lo", "out"])]
+    Logout,
+    /// 登录（手机号 + 密码），或导入已有 token
+    #[command(visible_alias = "l")]
+    Login {
+        #[arg(long)]
+        email: Option<String>,
+        #[arg(long)]
+        phone: Option<String>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// 查看账号信息
+    #[command(visible_alias = "i")]
+    Info,
+    /// 列出可用线路
+    #[command(visible_aliases = ["ls", "list"])]
+    Lines {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 导出节点（临时有效）
+    #[command(visible_aliases = ["x", "ex"])]
+    Export {
+        #[arg(short, long)]
+        line: Option<String>,
+        #[arg(long, default_value = "vmess")]
+        format: String,
+    },
+    /// 显示本机设备指纹
+    #[command(visible_alias = "dev")]
+    Device,
+    /// 强制恢复系统代理（异常残留时使用）
+    #[command(visible_aliases = ["po", "cleanup"])]
+    ProxyOff,
+    /// 内部：后台服务进程
+    #[command(hide = true)]
+    Daemon,
+}
+
+fn base_of(base: &Option<String>, cfg: &Config) -> String {
+    base.clone().unwrap_or_else(|| cfg.base_url.clone())
+}
+
+fn api_of(cfg: &Config, base: &str) -> Result<Api> {
+    Api::new(base, &cfg.device_id, &cfg.os_version, Some(cfg.token.clone()))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        // 让 `veee lines | head` 之类的管道提前关闭时不 panic
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let cli = Cli::parse();
+    let base = cli.base;
+    match cli.cmd {
+        Cmd::Connect { line, port, mode } => cmd_connect(&base, line, port, &mode).await,
+        Cmd::Disconnect => cmd_disconnect().await,
+        Cmd::Status => cmd_status().await,
+        Cmd::Start => {
+            ipc::ensure_daemon().await?;
+            println!("后台服务已启动（launchd 管理，开机自启）");
+            Ok(())
+        }
+        Cmd::Stop => cmd_stop().await,
+        Cmd::Daemon => daemon::run().await,
+        Cmd::Logout => cmd_logout().await,
+        Cmd::Login { email, phone, password, token } => {
+            cmd_login(&base, email, phone, password, token).await
+        }
+        Cmd::Info => cmd_info(&base).await,
+        Cmd::Lines { json } => cmd_lines(&base, json).await,
+        Cmd::Export { line, format } => cmd_export(&base, line, &format).await,
+        Cmd::Device => cmd_device(),
+        Cmd::ProxyOff => proxy::clear_all(),
+    }
+}
+
+// ---------- 后台服务 ----------
+
+async fn cmd_connect(
+    base: &Option<String>,
+    line: Option<String>,
+    port: Option<u16>,
+    mode: &str,
+) -> Result<()> {
+    if let Some(b) = base {
+        let mut cfg = Config::load()?;
+        if cfg.base_url != *b {
+            cfg.base_url = b.clone();
+            cfg.save()?;
+        }
+    }
+    let cfg = Config::load()?;
+    require_token(&cfg)?;
+    ipc::ensure_daemon().await?;
+    let mut args = serde_json::json!({ "mode": mode });
+    if let Some(l) = line {
+        args["line"] = serde_json::json!(l);
+    }
+    if let Some(p) = port {
+        args["port"] = serde_json::json!(p);
+    }
+    let st = ipc::call("connect", Some(args)).await?;
+    print_status(&st);
+    println!("\n后台服务在运行，关闭本窗口不影响连接。");
+    println!("  查看状态：veee status");
+    println!("  断开连接：veee disconnect");
+    println!("  停止服务：veee stop");
+    Ok(())
+}
+
+async fn cmd_disconnect() -> Result<()> {
+    if !ipc::ping().await {
+        bail!("后台服务未运行（veee start 启动，veee status 查看）");
+    }
+    ipc::call("disconnect", None).await?;
+    println!("已断开，系统代理已恢复（后台服务继续运行）");
+    Ok(())
+}
+
+async fn cmd_status() -> Result<()> {
+    if !ipc::ping().await {
+        println!("后台服务未运行。执行 veee start 或 veee connect 启动。");
+        return Ok(());
+    }
+    let st = ipc::call("status", None).await?;
+    print_status(&st);
+    Ok(())
+}
+
+async fn cmd_stop() -> Result<()> {
+    ipc::uninstall()?;
+    for _ in 0..30 {
+        if !ipc::ping().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // 主动停止服务：关闭自动重连，下次启动保持未连接
+    if let Ok(mut cfg) = Config::load() {
+        cfg.was_connected = false;
+        let _ = cfg.save();
+    }
+    println!("后台服务已停止，系统代理已恢复");
+    Ok(())
+}
+
+fn print_status(s: &serde_json::Value) {
+    if s["connected"].as_bool().unwrap_or(false) {
+        let c = &s["conn"];
+        println!("● 已连接");
+        println!(
+            "  线路    : {} (id {})",
+            c["line_name"].as_str().unwrap_or("?"),
+            c["line_id"].as_u64().unwrap_or(0)
+        );
+        println!("  节点    : {}", c["node"].as_str().unwrap_or("?"));
+        println!(
+            "  模式    : {}",
+            if c["mode"].as_str() == Some("global") { "全局" } else { "智能分流" }
+        );
+        println!(
+            "  代理    : HTTP 127.0.0.1:{} / SOCKS5 127.0.0.1:{}",
+            s["http_port"], s["socks_port"]
+        );
+        println!(
+            "  系统代理: {}",
+            if s["system_proxy"].as_bool().unwrap_or(false) { "已设置" } else { "未设置" }
+        );
+        if let Some(since) = c["since"].as_u64() {
+            let dt = chrono::DateTime::from_timestamp(since as i64, 0)
+                .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default();
+            println!("  连接于  : {dt}");
+        }
+    } else {
+        println!("○ 未连接（后台服务运行中）");
+        println!("  开始连接：veee connect");
+    }
+    if let Some(up) = s["daemon_uptime"].as_u64() {
+        println!("  服务运行: {}", human_duration(up));
+    }
+}
+
+fn human_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        format!("{} 分 {} 秒", secs / 60, secs % 60)
+    } else {
+        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+// ---------- 直接命令（不经过后台服务） ----------
+
+async fn cmd_login(
+    base: &Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    password: Option<String>,
+    token: Option<String>,
+) -> Result<()> {
+    let mut cfg = Config::load()?;
+    let base = base_of(base, &cfg);
+
+    if let Some(t) = token {
+        cfg.token = t;
+        cfg.base_url = base;
+        cfg.save()?;
+        let api = api_of(&cfg, &cfg.base_url.clone())?;
+        match api.info().await {
+            Ok(_) => println!("登录态已保存并验证通过"),
+            Err(e) => println!("警告：token 已保存，但验证失败：{e}"),
+        }
+        return Ok(());
+    }
+
+    let is_email = email.is_some();
+    let account = phone
+        .or(email)
+        .ok_or_else(|| anyhow!("请用 --phone（推荐）或 --email 指定账号"))?;
+    // 密码不落命令行：--password > VEEE_PASSWORD > 交互式隐藏输入
+    let password = match password {
+        Some(p) if !p.is_empty() => p,
+        _ => match std::env::var("VEEE_PASSWORD") {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    bail!("非交互环境无法输入密码，请设置 VEEE_PASSWORD 环境变量");
+                }
+                rpassword::prompt_password("密码（输入不回显）: ")
+                    .context("读取密码失败")?
+            }
+        },
+    };
+    let api = Api::new(&base, &cfg.device_id, &cfg.os_version, None)?;
+    let hostname = config::hostname();
+    let os_type = format!("macOS {}", cfg.os_version);
+    let (tok, ty) = match api.login(&account, &password, &hostname, &os_type).await {
+        Ok(v) => v,
+        Err(e) if is_email && e.to_string().contains("手机号") => {
+            bail!("邮箱登录不被服务端支持，请改用 --phone 138xxxxxxxx 登录");
+        }
+        Err(e) => return Err(e),
+    };
+    cfg.token = tok;
+    cfg.base_url = base;
+    cfg.save()?;
+    println!("登录成功（{ty}），登录态已保存到 {}", Config::path().display());
+    Ok(())
+}
+
+async fn cmd_logout() -> Result<()> {
+    // 有后台连接则先断开（恢复系统代理、结束服务端会话）
+    if ipc::ping().await {
+        let _ = ipc::call("disconnect", None).await;
+    }
+    let mut cfg = Config::load()?;
+    if cfg.token.is_empty() {
+        println!("当前未登录");
+        return Ok(());
+    }
+    cfg.token.clear();
+    cfg.last_link_key = None;
+    cfg.last_line = None;
+    cfg.save()?;
+    println!("已退出登录，本地 token 已清除（设备指纹保留）");
+    Ok(())
+}
+
+async fn cmd_info(base: &Option<String>) -> Result<()> {
+    let cfg = Config::load()?;
+    require_token(&cfg)?;
+    let api = api_of(&cfg, &base_of(base, &cfg))?;
+    let info = api.info().await?;
+    let id = info.get("id").and_then(|v| v.as_u64());
+    let is_vip = info.get("isVip").and_then(|v| v.as_i64()).unwrap_or(0);
+    let expire = info.get("expire").and_then(|v| v.as_i64()).unwrap_or(0);
+    let expired = info.get("expired").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ipinfo = info.get("ipInfo").cloned().unwrap_or(serde_json::Value::Null);
+    println!("账号 ID : {}", id.map(|v| v.to_string()).unwrap_or_else(|| "-".into()));
+    println!(
+        "会员    : {}",
+        match is_vip {
+            1 => "VIP",
+            2 => "SVip",
+            _ => "免费",
+        }
+    );
+    if expire > 0 {
+        let dt = chrono::DateTime::from_timestamp(expire, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "-".into());
+        println!("到期    : {dt}{}", if expired { "（已过期）" } else { "" });
+    }
+    let ip = ipinfo.get("ip").and_then(|v| v.as_str()).unwrap_or("-");
+    let country = ipinfo.get("countryName").and_then(|v| v.as_str()).unwrap_or("-");
+    println!("出口 IP : {} ({})", ip, country);
+    Ok(())
+}
+
+async fn cmd_lines(base: &Option<String>, json: bool) -> Result<()> {
+    let cfg = Config::load()?;
+    require_token(&cfg)?;
+    let api = api_of(&cfg, &base_of(base, &cfg))?;
+    let lines = api.lines().await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&lines)?);
+        return Ok(());
+    }
+    // 按显示宽度对齐（中文占 2 列），列宽自适应
+    fn pad(s: &str, width: usize) -> String {
+        let w = unicode_width::UnicodeWidthStr::width(s);
+        if w >= width {
+            s.to_string()
+        } else {
+            format!("{}{}", s, " ".repeat(width - w))
+        }
+    }
+    let id_w = 5;
+    let name_w = lines
+        .iter()
+        .map(|l| unicode_width::UnicodeWidthStr::width(l.display_name().as_str()))
+        .max()
+        .unwrap_or(8)
+        .max(6);
+    let country_w = 4;
+    println!(
+        "{} {} {} {}",
+        pad("ID", id_w),
+        pad("线路", name_w),
+        pad("地区", country_w),
+        "标记"
+    );
+    for l in &lines {
+        let mut marks = Vec::new();
+        if l.recommend {
+            marks.push("推荐");
+        }
+        if l.auto {
+            marks.push("自动");
+        }
+        if l.svip {
+            marks.push("SVip");
+        }
+        println!(
+            "{} {} {} {}",
+            pad(&l.id.to_string(), id_w),
+            pad(&l.display_name(), name_w),
+            pad(&l.country.to_uppercase(), country_w),
+            marks.join(",")
+        );
+    }
+    println!("\n共 {} 条线路", lines.len());
+    Ok(())
+}
+
+async fn cmd_export(base: &Option<String>, line: Option<String>, format: &str) -> Result<()> {
+    let mut cfg = Config::load()?;
+    require_token(&cfg)?;
+    let api = api_of(&cfg, &base_of(base, &cfg))?;
+    let line = api.pick_line(line.as_deref(), cfg.last_line).await?;
+    let node = api.link_begin(line.id, &cfg.model).await?;
+    // 导出后结束会话，避免占用连接数
+    api.link_end(&node.link_key).await.ok();
+    cfg.last_line = Some(line.id);
+    cfg.save()?;
+    match format {
+        "vmess" => println!("{}", vmess_url(&line, &node)),
+        "clash" | "mihomo" => print!("{}", build_config(&node, 17890, None, true)),
+        "json" => println!("{}", serde_json::to_string_pretty(&node)?),
+        other => bail!("未知格式 {other}（支持 vmess / clash / json）"),
+    }
+    Ok(())
+}
+
+fn cmd_device() -> Result<()> {
+    let cfg = Config::load()?;
+    println!("deviceId : {}", cfg.device_id);
+    println!("model    : {}", cfg.model);
+    println!("osVersion: {}", cfg.os_version);
+    println!("hostname : {}", config::hostname());
+    println!("config   : {}", Config::path().display());
+    Ok(())
+}
+
+fn require_token(cfg: &Config) -> Result<()> {
+    if cfg.token.is_empty() {
+        bail!("尚未登录，请先运行：veee login --phone <手机号> --password <密码>");
+    }
+    Ok(())
+}
+
+fn vmess_url(line: &Line, node: &Node) -> String {
+    let obj = serde_json::json!({
+        "v": "2",
+        "ps": line.display_name(),
+        "add": node.server(),
+        "port": node.server_port(),
+        "id": node.password,
+        "aid": 4,
+        "scy": "auto",
+        "net": "ws",
+        "type": "none",
+        "host": node.domain,
+        "path": node.path,
+        "tls": "tls",
+        "sni": node.domain
+    });
+    let raw = serde_json::to_string(&obj).unwrap_or_default();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+    format!("vmess://{b64}")
+}
