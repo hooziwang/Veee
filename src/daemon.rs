@@ -150,6 +150,133 @@ pub async fn run() -> Result<()> {
         });
     }
 
+    // 线路健康监控：连接中但代理不可用时，自动热切换到可用线路
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut failures: u32 = 0;
+            let mut last_switch = Instant::now() - Duration::from_secs(300);
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                // 短锁取端口
+                let port = {
+                    let s = st.lock().await;
+                    if s.conn.is_none() {
+                        failures = 0;
+                        continue;
+                    }
+                    s.http_port
+                };
+                // 不持锁探测
+                let ok = probe_via_proxy(port).await;
+                let mut s = st.lock().await;
+                if s.conn.is_none() {
+                    failures = 0;
+                    continue;
+                }
+                if ok {
+                    if failures > 0 {
+                        log("线路探测恢复正常");
+                    }
+                    failures = 0;
+                    continue;
+                }
+                failures += 1;
+                if failures < 2 {
+                    log("线路探测失败（1/2），继续观察");
+                    continue;
+                }
+                if last_switch.elapsed() < Duration::from_secs(90) {
+                    log("线路仍不可用，但切换冷却中");
+                    continue;
+                }
+                log(&format!("线路连续 {failures} 次探测失败，开始自动切换"));
+                let t0 = Instant::now();
+                match switch_line(&mut s).await {
+                    Ok(name) => {
+                        log(&format!(
+                            "已自动切换到线路：{name}（耗时 {:.1}s）",
+                            t0.elapsed().as_secs_f64()
+                        ));
+                        failures = 0;
+                    }
+                    Err(e) => log(&format!("自动切换失败：{e:#}")),
+                }
+                last_switch = Instant::now();
+            }
+        });
+    }
+
+    // 后台线路测速：每 3 分钟测一条推荐线路的延迟（临时内核，不打断主连接）
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut idx = 0usize;
+            loop {
+                let (port, cur_id) = {
+                    let s = st.lock().await;
+                    if s.conn.is_none() {
+                        continue;
+                    }
+                    (
+                        s.http_port,
+                        s.conn.as_ref().and_then(|c| c["line_id"].as_u64()),
+                    )
+                };
+                if !probe_via_proxy(port).await {
+                    continue;
+                }
+                let cfg = match Config::load() {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                if cfg.token.is_empty() {
+                    continue;
+                }
+                let api = match Api::new(
+                    &cfg.base_url,
+                    &cfg.device_id,
+                    &cfg.os_version,
+                    Some(cfg.token.clone()),
+                ) {
+                    Ok(a) => a,
+                    Err(_) => continue,
+                };
+                let lines = match api.lines().await {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                let candidates: Vec<_> = lines
+                    .iter()
+                    .filter(|l| l.auto || l.recommend)
+                    .filter(|l| Some(l.id) != cur_id)
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let line = candidates[idx % candidates.len()].clone();
+                idx += 1;
+                match measure_line(&api, &cfg, &line).await {
+                    Ok(rtt) => {
+                        let mut t = crate::latency::Table::load();
+                        t.record_ok(line.id, rtt);
+                        t.save();
+                        log(&format!("测速：{} RTT {}ms", line.display_name(), rtt));
+                    }
+                    Err(e) => {
+                        let mut t = crate::latency::Table::load();
+                        t.record_fail(line.id);
+                        t.save();
+                        log(&format!("测速：{} 不可用（{e:#}）", line.display_name()));
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(180)).await;
+            }
+        });
+    }
+
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -341,6 +468,218 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
     let _ = cfg.save();
 
     Ok(state.status())
+}
+
+/// 通过本地代理探测外网连通性（目标在代理规则内，必定走代理）。
+/// 用系统 curl 而非 reqwest：reqwest 的代理实现与 Veee 内核的 CONNECT 入站不兼容，
+/// 会导致探测永远失败（实测）；curl 与手动测试行为一致。
+async fn probe_via_proxy(port: u16) -> bool {
+    let out = tokio::process::Command::new("curl")
+        .args([
+            "-x",
+            &format!("http://127.0.0.1:{port}"),
+            "-s",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "5",
+            "https://www.google.com/generate_204",
+        ])
+        .output()
+        .await;
+    match out {
+        Ok(o) => {
+            let code = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            code == "204" || code == "200"
+        }
+        Err(_) => false,
+    }
+}
+
+/// 用临时内核测一条线路的 RTT（不影响主连接）
+async fn measure_line(
+    api: &Api,
+    cfg: &Config,
+    line: &crate::api::Line,
+) -> Result<u64> {
+    let node = api.link_begin(line.id, &cfg.model).await?;
+    let api_host = cfg
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let vbin = veee_kernel::find_veee_kernel(None)?;
+    let mut k = VeeeKernel::start(&vbin).await?;
+    let res = async {
+        k.connect(&node, true, None, &api_host, 25457, 25456).await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut rtts: Vec<u64> = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            if probe_via_proxy(25456).await {
+                rtts.push(t0.elapsed().as_millis() as u64);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if rtts.is_empty() {
+            anyhow::bail!("探测全部失败");
+        }
+        rtts.sort();
+        Ok(rtts[rtts.len() / 2])
+    }
+    .await;
+    let _ = k.stop().await;
+    let _ = api.link_end(&node.link_key).await;
+    res
+}
+
+/// 带重试的探测（新链路建立需要时间，单次失败不足以判定）
+async fn probe_with_retry(port: u16, attempts: u32) -> bool {
+    for i in 0..attempts {
+        if probe_via_proxy(port).await {
+            return true;
+        }
+        if i + 1 < attempts {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+    false
+}
+
+/// 自动切换：按官方推荐优先的顺序尝试候选线路，内核热切换（不重启内核、端口不变）
+async fn switch_line(state: &mut State) -> Result<String> {
+    let mut cfg = Config::load()?;
+    let api = Api::new(
+        &cfg.base_url,
+        &cfg.device_id,
+        &cfg.os_version,
+        Some(cfg.token.clone()),
+    )?;
+    let lines = api.lines().await?;
+    let current_id = state
+        .conn
+        .as_ref()
+        .and_then(|c| c["line_id"].as_u64());
+    let mode = state
+        .conn
+        .as_ref()
+        .and_then(|c| c["mode"].as_str())
+        .unwrap_or("smart")
+        .to_string();
+    let global = mode == "global";
+    let pac = if global {
+        None
+    } else {
+        api.rules().await.ok()
+    };
+    let global = global || pac.is_none();
+    let api_host = cfg
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let (port, socks) = (state.http_port, state.socks_port);
+    let old_link_key = cfg.last_link_key.clone();
+    let old_line_id = current_id;
+
+    // 候选排序：质量表实测 RTT（最快优先）> 推荐+自动 > 自动 > 其他 > 最近失败
+    let table = crate::latency::Table::load();
+    let mut candidates: Vec<crate::api::Line> = lines
+        .iter()
+        .filter(|l| Some(l.id) != current_id)
+        .cloned()
+        .collect();
+    candidates.sort_by_key(|l| {
+        if let Some(rtt) = table.fresh_rtt(l.id) {
+            (0u64, rtt)
+        } else if table.recently_failed(l.id) {
+            (4u64, 0u64)
+        } else if l.recommend && l.auto {
+            (1u64, 0u64)
+        } else if l.auto {
+            (2u64, 0u64)
+        } else {
+            (3u64, 0u64)
+        }
+    });
+
+    let kernel = state
+        .kernel
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("内核未运行"))?;
+
+    let mut last_err = String::from("无候选线路");
+    for line in candidates.iter().take(2) {
+        let node = match api.link_begin(line.id, &cfg.model).await {
+            Ok(n) => n,
+            Err(e) => {
+                last_err = format!("{}: {e:#}", line.display_name());
+                continue;
+            }
+        };
+        // 内核不支持在已连接状态下直接 connect：先断开旧节点再连新节点
+        let _ = kernel.rpc_disconnect().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Err(e) = kernel
+            .connect(&node, global, pac.as_ref(), &api_host, socks, port)
+            .await
+        {
+            last_err = format!("{}: {e:#}", line.display_name());
+            continue;
+        }
+        // 内核已连上新节点：先乐观更新状态（即使探测尚未通过，状态也要与实际一致）
+        state.conn = Some(json!({
+            "line_id": line.id,
+            "line_name": line.display_name(),
+            "node": format!("{}:{}", node.server(), node.server_port()),
+            "mode": if global { "global" } else { "smart" },
+            "since": now_secs(),
+        }));
+        cfg.last_line = Some(line.id);
+        cfg.last_link_key = Some(node.link_key.clone());
+        cfg.last_mode = Some(if global { "global".into() } else { "smart".into() });
+        cfg.was_connected = true;
+        let _ = cfg.save();
+
+        // 新链路建立需要时间：等待 + 最多 4 次探测
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if !probe_with_retry(port, 4).await {
+            last_err = format!("{}: 切换后探测未通过（状态已更新，继续尝试）", line.display_name());
+            continue;
+        }
+        // 异步结束旧会话（不影响切换）
+        if let Some(key) = old_link_key {
+            if Some(line.id) != old_line_id {
+                let api2 = Api::new(
+                    &cfg.base_url,
+                    &cfg.device_id,
+                    &cfg.os_version,
+                    Some(cfg.token.clone()),
+                );
+                if let Ok(a) = api2 {
+                    tokio::spawn(async move {
+                        let _ = a.link_end(&key).await;
+                    });
+                }
+            }
+        }
+        let rtt_note = table
+            .fresh_rtt(line.id)
+            .map(|r| format!("，RTT {r}ms"))
+            .unwrap_or_default();
+        return Ok(format!("{}{}", line.display_name(), rtt_note));
+    }
+    bail!("{last_err}")
 }
 
 async fn disconnect(state: &mut State, notify_server: bool, user_requested: bool) -> Result<()> {

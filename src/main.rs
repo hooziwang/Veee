@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod daemon;
 mod ipc;
+mod latency;
 mod kernel;
 mod proxy;
 mod veee_kernel;
