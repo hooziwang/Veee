@@ -49,6 +49,9 @@ enum Cmd {
         /// 分流模式：smart（默认，按官方规则）/ global
         #[arg(long, default_value = "smart")]
         mode: String,
+        /// 本次连接禁用自动切换（不改变全局设置）
+        #[arg(long)]
+        no_switch: bool,
     },
     /// 断开连接并恢复系统代理（后台服务继续运行）
     #[command(visible_aliases = ["d", "down"])]
@@ -56,6 +59,12 @@ enum Cmd {
     /// 查看后台服务与连接状态
     #[command(visible_aliases = ["s", "st"])]
     Status,
+    /// 自动切换开关：autoswitch [on|off]
+    #[command(name = "autoswitch", visible_aliases = ["as", "auto"])]
+    AutoSwitch {
+        /// on / off（省略则查看当前状态）
+        action: Option<String>,
+    },
     /// 启动后台服务（安装到 launchd，开机自启）
     #[command(visible_aliases = ["on", "serve"])]
     Start,
@@ -123,9 +132,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let base = cli.base;
     match cli.cmd {
-        Cmd::Connect { line, port, mode } => cmd_connect(&base, line, port, &mode).await,
+        Cmd::Connect { line, port, mode, no_switch } => cmd_connect(&base, line, port, &mode, no_switch).await,
         Cmd::Disconnect => cmd_disconnect().await,
         Cmd::Status => cmd_status().await,
+        Cmd::AutoSwitch { action } => cmd_autoswitch(action).await,
         Cmd::Start => {
             ipc::ensure_daemon().await?;
             println!("后台服务已启动（launchd 管理，开机自启）");
@@ -152,6 +162,7 @@ async fn cmd_connect(
     line: Option<String>,
     port: Option<u16>,
     mode: &str,
+    no_switch: bool,
 ) -> Result<()> {
     if let Some(b) = base {
         let mut cfg = Config::load()?;
@@ -169,6 +180,9 @@ async fn cmd_connect(
     }
     if let Some(p) = port {
         args["port"] = serde_json::json!(p);
+    }
+    if no_switch {
+        args["no_switch"] = serde_json::json!(true);
     }
     let st = ipc::call("connect", Some(args)).await?;
     print_status(&st);
@@ -188,6 +202,30 @@ async fn cmd_disconnect() -> Result<()> {
     Ok(())
 }
 
+async fn cmd_autoswitch(action: Option<String>) -> Result<()> {
+    let mut cfg = Config::load()?;
+    match action.as_deref() {
+        None | Some("") => {
+            println!(
+                "自动切换（故障转移）：{}",
+                if cfg.auto_switch { "开" } else { "关" }
+            );
+        }
+        Some("on") => {
+            cfg.auto_switch = true;
+            cfg.save()?;
+            println!("已开启自动切换");
+        }
+        Some("off") => {
+            cfg.auto_switch = false;
+            cfg.save()?;
+            println!("已关闭自动切换（线路不可用时会保持当前线路）");
+        }
+        Some(other) => bail!("用法：veee autoswitch [on|off]（收到 {other}）"),
+    }
+    Ok(())
+}
+
 async fn cmd_status() -> Result<()> {
     if !ipc::ping().await {
         println!("后台服务未运行。执行 veee start 或 veee connect 启动。");
@@ -200,18 +238,23 @@ async fn cmd_status() -> Result<()> {
 
 async fn cmd_stop() -> Result<()> {
     ipc::uninstall()?;
+    // 等 launchd 服务真正卸载完成（bootout 是异步的，否则紧接着的 on 会撞上时序）
+    for _ in 0..50 {
+        if !ipc::is_loaded() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     for _ in 0..30 {
         if !ipc::ping().await {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    // 主动停止服务：关闭自动重连，下次启动保持未连接
-    if let Ok(mut cfg) = Config::load() {
-        cfg.was_connected = false;
-        let _ = cfg.save();
-    }
+    // 只停止服务，保留连接状态标记：更新后 vee on 会自动恢复连接。
+    // 若确实不想再连接，请先 vee d 断开（会清除标记）。
     println!("后台服务已停止，系统代理已恢复");
+    println!("（连接状态已保留：veee on 会自动恢复；如需彻底断开请先 vee d）");
     Ok(())
 }
 
@@ -236,6 +279,10 @@ fn print_status(s: &serde_json::Value) {
         println!(
             "  系统代理: {}",
             if s["system_proxy"].as_bool().unwrap_or(false) { "已设置" } else { "未设置" }
+        );
+        println!(
+            "  自动切换: {}",
+            if s["auto_switch"].as_bool().unwrap_or(true) { "开" } else { "关" }
         );
         if let Some(since) = c["since"].as_u64() {
             let dt = chrono::DateTime::from_timestamp(since as i64, 0)

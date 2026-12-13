@@ -5,7 +5,7 @@ use std::process::Command;
 
 pub const DEFAULT_BASE: &str = "https://cdn.kisslucky.com:9527";
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub token: String,
@@ -31,6 +31,36 @@ pub struct Config {
     /// 上次使用的分流模式（smart/global）
     #[serde(default)]
     pub last_mode: Option<String>,
+    /// 全局自动切换开关（默认开启）
+    #[serde(default = "default_true")]
+    pub auto_switch: bool,
+    /// 上次连接是否禁用了自动切换（供自动重连保持）
+    #[serde(default)]
+    pub last_conn_no_switch: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            base_url: default_base(),
+            device_id: String::new(),
+            model: String::new(),
+            os_version: String::new(),
+            last_line: None,
+            last_link_key: None,
+            mix_port: None,
+            was_connected: false,
+            last_mode: None,
+            kernel_path: None,
+            auto_switch: true,
+            last_conn_no_switch: false,
+        }
+    }
 }
 
 fn default_base() -> String {

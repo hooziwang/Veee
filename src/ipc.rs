@@ -94,7 +94,7 @@ fn launchctl(args: &[&str]) -> std::process::Output {
         .expect("launchctl 执行失败")
 }
 
-fn is_loaded() -> bool {
+pub fn is_loaded() -> bool {
     launchctl(&["print", &format!("gui/{}/{LABEL}", uid())]).status.success()
 }
 

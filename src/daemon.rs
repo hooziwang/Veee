@@ -35,12 +35,19 @@ impl State {
     }
 
     fn status(&self) -> Value {
+        let global = Config::load().map(|c| c.auto_switch).unwrap_or(true);
+        let conn_no_switch = self
+            .conn
+            .as_ref()
+            .and_then(|c| c["no_switch"].as_bool())
+            .unwrap_or(false);
         json!({
             "connected": self.conn.is_some(),
             "conn": self.conn,
             "http_port": self.http_port,
             "socks_port": self.socks_port,
             "system_proxy": self.sysproxy.is_some(),
+            "auto_switch": global && !conn_no_switch,
             "daemon_uptime": self.started.elapsed().as_secs(),
         })
     }
@@ -89,6 +96,7 @@ pub async fn run() -> Result<()> {
                 let args = json!({
                     "line": cfg.last_line.map(|v| v.to_string()).unwrap_or_default(),
                     "mode": cfg.last_mode.clone().unwrap_or_else(|| "smart".into()),
+                    "no_switch": cfg.last_conn_no_switch,
                 });
                 let mut s = st.lock().await;
                 match connect(&mut s, args).await {
@@ -140,7 +148,10 @@ pub async fn run() -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     let mut s = st.lock().await;
                     if s.conn.is_none() {
-                        match connect(&mut s, json!({})).await {
+                        let ns = Config::load()
+                            .map(|c| c.last_conn_no_switch)
+                            .unwrap_or(false);
+                        match connect(&mut s, json!({"no_switch": ns})).await {
                             Ok(_) => log("内核退出后自动重连成功"),
                             Err(e) => log(&format!("内核退出后自动重连失败: {e:#}")),
                         }
@@ -184,6 +195,19 @@ pub async fn run() -> Result<()> {
                 failures += 1;
                 if failures < 2 {
                     log("线路探测失败（1/2），继续观察");
+                    continue;
+                }
+                // 自动切换开关检查（全局设置 + 本次连接覆盖）
+                let cfg_now = Config::load().unwrap_or_default();
+                let conn_no_switch = s
+                    .conn
+                    .as_ref()
+                    .and_then(|c| c["no_switch"].as_bool())
+                    .unwrap_or(false);
+                if !cfg_now.auto_switch || conn_no_switch {
+                    if failures == 2 {
+                        log("线路不可用（自动切换已禁用，保持当前线路）");
+                    }
                     continue;
                 }
                 if last_switch.elapsed() < Duration::from_secs(90) {
@@ -386,6 +410,10 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .unwrap_or("smart")
         .to_string();
+    let no_switch = args
+        .get("no_switch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let port = args
         .get("port")
         .and_then(|v| v.as_u64())
@@ -457,6 +485,7 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
         "mode": if global { "global" } else { "smart" },
         "since": now_secs(),
         "kernel_version": ver,
+        "no_switch": no_switch,
     }));
 
     // 记录最近使用的线路、模式和连接状态（供自动重连）
@@ -464,6 +493,7 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
     cfg.last_link_key = Some(node.link_key.clone());
     cfg.mix_port = Some(port);
     cfg.last_mode = Some(if global { "global".into() } else { "smart".into() });
+    cfg.last_conn_no_switch = no_switch;
     cfg.was_connected = true;
     let _ = cfg.save();
 
