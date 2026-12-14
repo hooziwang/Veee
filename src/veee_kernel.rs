@@ -223,7 +223,7 @@ impl VeeeKernel {
         self.stdin.flush().await?;
 
         // 轮询 status 直到就绪（最多 12 秒）
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         loop {
             match self
                 .call_with_timeout("status", None, Duration::from_secs(2))
@@ -242,14 +242,6 @@ impl VeeeKernel {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-    }
-
-    /// 只发送 disconnect 命令（不杀进程），用于线路热切换
-    pub async fn rpc_disconnect(&mut self) -> Result<()> {
-        let _ = self
-            .call_with_timeout("disconnect", None, Duration::from_secs(5))
-            .await;
-        Ok(())
     }
 
     /// 内核进程是否存活
