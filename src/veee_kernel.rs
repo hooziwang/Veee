@@ -239,56 +239,67 @@ impl VeeeKernel {
             }
         }
 
-        let mut direct_parts: Vec<String> = Vec::new();
-        direct_parts.extend(extra_direct.iter().filter(|s| !s.is_empty()).cloned());
+        // 拼接规则时直接借用字符串，避免每次 connect 克隆十几万条域名
+        let mut direct_parts: Vec<&str> = Vec::new();
+        direct_parts.extend(
+            extra_direct
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_str()),
+        );
         if !api_host.is_empty() {
-            direct_parts.push(api_host.to_string());
+            direct_parts.push(api_host);
         }
         for d in direct.suffix.iter() {
             if blocked_direct.contains(d) && !covered_by(d, &manual_direct) {
                 continue;
             }
-            direct_parts.push(d.clone());
+            direct_parts.push(d.as_str());
         }
         if let Some(r) = rules {
             for d in &r.direct_domains {
                 if blocked_direct.contains(d) && !covered_by(d, &manual_direct) {
                     continue;
                 }
-                direct_parts.push(d.clone());
+                direct_parts.push(d.as_str());
             }
         }
         let direct_domains = direct_parts.join(",");
 
-        let mut proxy_parts: Vec<String> = Vec::new();
-        proxy_parts.extend(extra_proxy.iter().filter(|s| !s.is_empty()).cloned());
+        let mut proxy_parts: Vec<&str> = Vec::new();
+        proxy_parts.extend(
+            extra_proxy
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_str()),
+        );
         for d in proxy.suffix.iter() {
             if covered_by(d, &manual_direct) {
                 continue;
             }
-            proxy_parts.push(d.clone());
+            proxy_parts.push(d.as_str());
         }
         if let Some(r) = rules {
             for d in &r.proxy_domains {
                 if covered_by(d, &manual_direct) {
                     continue;
                 }
-                proxy_parts.push(d.clone());
+                proxy_parts.push(d.as_str());
             }
         }
         let proxy_domains = proxy_parts.join(",");
 
-        let mut direct_ip_parts: Vec<String> = Vec::new();
-        direct_ip_parts.extend(direct.ip.iter().cloned());
+        let mut direct_ip_parts: Vec<&str> = Vec::new();
+        direct_ip_parts.extend(direct.ip.iter().map(|s| s.as_str()));
         if let Some(r) = rules {
-            direct_ip_parts.extend(r.direct_ips.iter().cloned());
+            direct_ip_parts.extend(r.direct_ips.iter().map(|s| s.as_str()));
         }
         let direct_ips = direct_ip_parts.join(",");
 
-        let mut proxy_ip_parts: Vec<String> = Vec::new();
-        proxy_ip_parts.extend(proxy.ip.iter().cloned());
+        let mut proxy_ip_parts: Vec<&str> = Vec::new();
+        proxy_ip_parts.extend(proxy.ip.iter().map(|s| s.as_str()));
         if let Some(r) = rules {
-            proxy_ip_parts.extend(r.proxy_ips.iter().cloned());
+            proxy_ip_parts.extend(r.proxy_ips.iter().map(|s| s.as_str()));
         }
         let proxy_ips = proxy_ip_parts.join(",");
 
