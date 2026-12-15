@@ -242,8 +242,8 @@ async fn build_clients() -> Result<Vec<reqwest::Client>> {
         .unwrap_or(17890);
     let mk = |proxy: Option<String>, no_proxy: bool| -> Result<reqwest::Client> {
         let mut b = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
             .user_agent(concat!("veee-cli/", env!("VEEE_VERSION")));
         if let Some(p) = proxy {
             b = b.proxy(reqwest::Proxy::all(p)?);
@@ -263,14 +263,18 @@ async fn build_clients() -> Result<Vec<reqwest::Client>> {
         .await,
         Ok(Ok(_))
     );
+    let mut explicit_proxy = false;
     if reachable {
         if let Ok(c) = mk(Some(format!("http://127.0.0.1:{port}")), false) {
             out.push(c);
+            explicit_proxy = true;
         }
     }
-    // 2) 遵循环境变量 / 系统代理
-    if let Ok(c) = mk(None, false) {
-        out.push(c);
+    // 2) 遵循环境变量 / 系统代理（已显式配置本地代理时跳过，避免重复尝试同一路径）
+    if !explicit_proxy {
+        if let Ok(c) = mk(None, false) {
+            out.push(c);
+        }
     }
     // 3) 直连（镜像站 cdn.jsdelivr.net 有时国内可直连）
     if let Ok(c) = mk(None, true) {
