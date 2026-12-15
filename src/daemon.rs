@@ -206,17 +206,22 @@ pub async fn run() -> Result<()> {
                                             cfg.rules_update_at
                                         ));
                                         match update_rules(&st, cfg.rules_auto_apply).await {
-                                            Ok(v) => log(&format!(
-                                                "自动更新规则库成功：直连域名 {} / 代理域名 {} / 直连 IP {}{}",
-                                                v["direct_domains"],
-                                                v["proxy_domains"],
-                                                v["direct_ips"],
-                                                if v["reconnected"].as_bool().unwrap_or(false) {
-                                                    "（已重连生效）"
+                                            Ok(v) => {
+                                                let note = if v["reconnected"].as_bool().unwrap_or(false) {
+                                                    "（已重连生效）".to_string()
+                                                } else if let Some(err) = v["reconnect_error"].as_str() {
+                                                    format!("（重连失败，将自动重试: {err}）")
                                                 } else {
-                                                    "（下次连接生效）"
-                                                }
-                                            )),
+                                                    "（下次连接生效）".to_string()
+                                                };
+                                                log(&format!(
+                                                    "自动更新规则库成功：直连域名 {} / 代理域名 {} / 直连 IP {}{}",
+                                                    v["direct_domains"],
+                                                    v["proxy_domains"],
+                                                    v["direct_ips"],
+                                                    note
+                                                ))
+                                            }
                                             Err(e) => log(&format!(
                                                 "自动更新规则库失败（30 分钟后重试）: {e:#}"
                                             )),
