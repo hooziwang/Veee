@@ -459,3 +459,74 @@ pub fn load_for_connect() -> Option<RuleData> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+
+    #[test]
+    fn parse_hhmm_valid_and_invalid() {
+        assert_eq!(parse_hhmm("00:00"), Some((0, 0)));
+        assert_eq!(parse_hhmm("23:59"), Some((23, 59)));
+        assert_eq!(parse_hhmm(" 9:05 "), Some((9, 5)));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("12:60"), None);
+        assert_eq!(parse_hhmm("abc"), None);
+        assert_eq!(parse_hhmm("00:00:00"), None);
+    }
+
+    #[test]
+    fn scheduled_time_handles_cross_day_and_missed() {
+        let now = Local.with_ymd_and_hms(2026, 12, 15, 15, 30, 0).unwrap();
+        // 今天的时间点已过 → 取今天
+        let sched = last_scheduled_at(now, 0, 0);
+        assert_eq!(sched, Local.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap());
+        // 今天的时间点还没到 → 取昨天
+        let sched_future = last_scheduled_at(now, 23, 0);
+        assert_eq!(sched_future, Local.with_ymd_and_hms(2026, 12, 14, 23, 0, 0).unwrap());
+        // 下一次更新是今天 23:00
+        let next = next_scheduled_at(now, 23, 0);
+        assert_eq!(next, Local.with_ymd_and_hms(2026, 12, 15, 23, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn normalize_domain_strips_prefixes_and_rejects_garbage() {
+        assert_eq!(normalize_domain("+.Google.com").as_deref(), Some("google.com"));
+        assert_eq!(normalize_domain("*.example.com.").as_deref(), Some("example.com"));
+        assert_eq!(normalize_domain(".foo.cn").as_deref(), Some("foo.cn"));
+        assert_eq!(normalize_domain("localhost"), None);
+        assert_eq!(normalize_domain("bad domain.com"), None);
+        assert_eq!(normalize_domain(""), None);
+    }
+
+    #[test]
+    fn parse_entries_handles_clash_and_classical_formats() {
+        let text = "payload:\n  - '+.Example.com'\n  - 'foo.cn'\n  - DOMAIN-SUFFIX,bar.com,PROXY\n  - DOMAIN-KEYWORD,ad\n  # comment\n";
+        assert_eq!(
+            parse_entries(text, Kind::DirectDomain),
+            vec!["example.com", "foo.cn", "bar.com"]
+        );
+        let ips = "payload:\n  - '1.2.3.0/24'\n  - '2001:db8::/32'\n  - IP-CIDR,10.0.0.0/8,no-resolve\n  - not-an-ip\n";
+        assert_eq!(parse_entries(ips, Kind::DirectIp), vec!["1.2.3.0/24", "10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn minimize_drops_covered_subdomains() {
+        let out = minimize(vec![
+            "a.example.com".into(),
+            "example.com".into(),
+            "b.example.com".into(),
+            "other.org".into(),
+        ]);
+        assert_eq!(out, vec!["example.com", "other.org"]);
+    }
+
+    #[test]
+    fn covered_by_matches_suffixes() {
+        let set: HashSet<String> = ["example.com".to_string()].into_iter().collect();
+        assert!(covered_by(&set, "a.b.example.com"));
+        assert!(covered_by(&set, "example.com"));
+        assert!(!covered_by(&set, "notexample.com"));
+    }
+}
