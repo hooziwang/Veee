@@ -88,8 +88,9 @@ pub fn save(data: &RuleData) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string(data)?;
-    // 先写临时文件再原子替换，避免另一个进程读到半截文件
-    let tmp = path.with_extension("json.tmp");
+    // 先写临时文件再原子替换，避免另一个进程读到半截文件；
+    // 临时文件名带 pid，避免并发写入时两个进程互相覆盖同一个临时文件
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &text)
         .with_context(|| format!("写入规则缓存失败: {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
