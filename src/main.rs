@@ -505,6 +505,17 @@ async fn cmd_lines(base: &Option<String>, json: bool) -> Result<()> {
 async fn cmd_export(base: &Option<String>, line: Option<String>, format: &str) -> Result<()> {
     let mut cfg = Config::load()?;
     require_token(&cfg)?;
+    // 同一设备新的 linkBegin 会使正在使用的连接在服务端失效，已连接时禁止导出
+    if let Ok(Ok(st)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        ipc::call("status", None),
+    )
+    .await
+    {
+        if st["connected"].as_bool().unwrap_or(false) {
+            bail!("当前已连接 veee，导出节点会打断正在使用的连接；请先执行 veee disconnect 再导出");
+        }
+    }
     let api = api_of(&cfg, &base_of(base, &cfg))?;
     let line = api.pick_line(line.as_deref(), cfg.last_line).await?;
     let node = api.link_begin(line.id, &cfg.model).await?;
