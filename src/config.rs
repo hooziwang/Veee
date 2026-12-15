@@ -116,12 +116,17 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, text)?;
+        // 先写临时文件再原子替换，避免 daemon 并发读取时读到写了一半的文件
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, text)
+            .with_context(|| format!("写入配置失败: {}", tmp.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, &path)
+            .with_context(|| format!("替换配置失败: {}", path.display()))?;
         Ok(())
     }
 
