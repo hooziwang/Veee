@@ -195,11 +195,7 @@ pub async fn run() -> Result<()> {
                                 last_invalid_at = None;
                                 let now = chrono::Local::now();
                                 let sched = crate::rules::last_scheduled_at(now, h, m);
-                                let updated_at = crate::rules::load()
-                                    .ok()
-                                    .flatten()
-                                    .map(|r| r.updated_at)
-                                    .unwrap_or(0);
+                                let updated_at = crate::rules::load_updated_at();
                                 let due = updated_at < sched.timestamp() as u64;
                                 if due {
                                     // 失败后 30 分钟内不重试

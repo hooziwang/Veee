@@ -97,6 +97,31 @@ pub fn save(data: &RuleData) -> Result<()> {
     Ok(())
 }
 
+/// 轻量读取缓存的 updated_at（只读文件头部，避免自动更新检查每分钟反序列化整个 rules.json）
+pub fn load_updated_at() -> u64 {
+    let path = cache_path();
+    let mut file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return 0,
+    };
+    use std::io::Read;
+    let mut buf = [0u8; 256];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return 0,
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    const MARKER: &str = "\"updated_at\":";
+    match head.find(MARKER) {
+        Some(idx) => {
+            let rest = &head[idx + MARKER.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        }
+        None => load().ok().flatten().map(|r| r.updated_at).unwrap_or(0),
+    }
+}
+
 /// 解析 "HH:MM" 格式的每日更新时间
 pub fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
     let (h, m) = s.trim().split_once(':')?;
