@@ -175,17 +175,24 @@ pub async fn run() -> Result<()> {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let mut last_attempt: Option<Instant> = None;
+            let mut last_invalid_at: Option<String> = None;
             loop {
                 if let Ok(cfg) = Config::load() {
                     if cfg.rules_enabled && cfg.rules_auto_update {
                         match crate::rules::parse_hhmm(&cfg.rules_update_at) {
                             None => {
-                                log(&format!(
-                                    "rules_update_at 配置无效：{}（应为 HH:MM）",
-                                    cfg.rules_update_at
-                                ));
+                                if last_invalid_at.as_deref()
+                                    != Some(cfg.rules_update_at.as_str())
+                                {
+                                    log(&format!(
+                                        "rules_update_at 配置无效：{}（应为 HH:MM）",
+                                        cfg.rules_update_at
+                                    ));
+                                    last_invalid_at = Some(cfg.rules_update_at.clone());
+                                }
                             }
                             Some((h, m)) => {
+                                last_invalid_at = None;
                                 let now = chrono::Local::now();
                                 let sched = crate::rules::last_scheduled_at(now, h, m);
                                 let updated_at = crate::rules::load()
