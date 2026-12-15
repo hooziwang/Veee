@@ -106,6 +106,8 @@ pub async fn run() -> Result<()> {
                 drop(s);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
+            // 启动时的 3 次快速重试都失败后，转为后台按更长间隔继续重试
+            spawn_reconnect_retry(st.clone(), "启动时");
         });
     }
 
@@ -141,12 +143,26 @@ pub async fn run() -> Result<()> {
                 drop(s);
                 if should_reconnect {
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    let mut s = st.lock().await;
-                    if s.conn.is_none() {
-                        match connect(&mut s, json!({})).await {
-                            Ok(_) => log("内核退出后自动重连成功"),
-                            Err(e) => log(&format!("内核退出后自动重连失败: {e:#}")),
+                    let res = {
+                        let cfg = match Config::load() {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        };
+                        let mode = cfg.last_mode.unwrap_or_else(|| "smart".into());
+                        let mut s = st.lock().await;
+                        if s.conn.is_none() {
+                            Some(connect(&mut s, json!({ "mode": mode })).await)
+                        } else {
+                            None
                         }
+                    };
+                    match res {
+                        Some(Ok(_)) => log("内核退出后自动重连成功"),
+                        Some(Err(e)) => {
+                            log(&format!("内核退出后自动重连失败: {e:#}"));
+                            spawn_reconnect_retry(st.clone(), "内核退出后");
+                        }
+                        None => {}
                     }
                 }
             }
@@ -314,6 +330,40 @@ async fn dispatch(req: Request, state: Arc<Mutex<State>>) -> Response {
     }
 }
 
+/// 连接意外中断/重连失败后，在后台按退避间隔继续重试恢复。
+/// 仅在配置仍标记为「应保持连接」（was_connected）时执行，用户主动断开则不重试。
+fn spawn_reconnect_retry(state: Arc<Mutex<State>>, label: &'static str) {
+    tokio::spawn(async move {
+        const DELAYS: &[u64] = &[5, 10, 20, 30, 60];
+        for (i, secs) in DELAYS.iter().enumerate() {
+            tokio::time::sleep(Duration::from_secs(*secs)).await;
+            let cfg = match Config::load() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if !cfg.was_connected {
+                return;
+            }
+            let mode = cfg.last_mode.clone().unwrap_or_else(|| "smart".into());
+            let mut s = state.lock().await;
+            if s.conn.is_some() {
+                return;
+            }
+            match connect(&mut s, json!({ "mode": mode })).await {
+                Ok(_) => {
+                    log(&format!("{label}自动重连成功（第 {} 次重试）", i + 1));
+                    return;
+                }
+                Err(e) => log(&format!(
+                    "{label}自动重连失败（第 {} 次重试）: {e:#}",
+                    i + 1
+                )),
+            }
+        }
+        log(&format!("{label}自动重连多次失败，停止重试"));
+    });
+}
+
 /// 更新公开规则库；apply=true 且当前已连接时自动重连使新规则生效
 async fn update_rules(state: &Arc<Mutex<State>>, apply: bool) -> Result<Value> {
     let _guard = RULES_UPDATE_LOCK.lock().await;
@@ -331,6 +381,8 @@ async fn update_rules(state: &Arc<Mutex<State>>, apply: bool) -> Result<Value> {
                 Err(e) => {
                     reconnect_error = Some(format!("{e:#}"));
                     log(&format!("规则库已更新，但自动重连失败: {e:#}"));
+                    drop(s);
+                    spawn_reconnect_retry(state.clone(), "规则库更新后");
                 }
             }
         }
