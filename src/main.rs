@@ -626,18 +626,22 @@ async fn cmd_domain_list(action: DirectAction, is_direct: bool) -> Result<()> {
 async fn cmd_rules(action: RulesAction) -> Result<()> {
     match action {
         RulesAction::Update => {
+            let cfg = Config::load()?;
+            let enabled = cfg.rules_enabled;
             println!("正在下载公开规则库（Loyalsoldier/clash-rules）…");
             if ipc::ping().await {
                 let v = ipc::call(
                     "rules_update",
-                    Some(serde_json::json!({ "apply": true })),
+                    Some(serde_json::json!({ "apply": enabled })),
                 )
                 .await?;
                 println!(
                     "规则库已更新：直连域名 {} 条 / 代理域名 {} 条 / 直连 IP {} 条",
                     v["direct_domains"], v["proxy_domains"], v["direct_ips"]
                 );
-                if v["reconnected"].as_bool().unwrap_or(false) {
+                if !enabled {
+                    println!("公开规则库当前已停用，新规则将在 veee rules on 启用后生效");
+                } else if v["reconnected"].as_bool().unwrap_or(false) {
                     println!("已重新连接，新规则已生效");
                 } else if let Some(e) = v["reconnect_error"].as_str() {
                     println!("提示：重连失败（{e}），可手动执行 veee connect 使规则生效");
@@ -652,7 +656,11 @@ async fn cmd_rules(action: RulesAction) -> Result<()> {
                     data.proxy_domains.len(),
                     data.direct_ips.len()
                 );
-                println!("后台服务未运行，新规则将在下次连接时生效");
+                if !enabled {
+                    println!("公开规则库当前已停用，新规则将在 veee rules on 启用后生效");
+                } else {
+                    println!("后台服务未运行，新规则将在下次连接时生效");
+                }
             }
         }
         RulesAction::Status => {
