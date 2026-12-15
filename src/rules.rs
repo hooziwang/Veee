@@ -314,7 +314,8 @@ fn parse_entries(text: &str, kind: Kind) -> Vec<String> {
     out
 }
 
-fn normalize_domain(raw: &str) -> Option<String> {
+/// 规范化并校验域名（小写、去掉 `+.` / `*.` / 前导点和尾部点，仅保留合法域名字符）
+pub fn normalize_domain(raw: &str) -> Option<String> {
     let s = raw.trim().to_lowercase();
     let s = s.strip_prefix("+.").unwrap_or(&s);
     let s = s.strip_prefix("*.").unwrap_or(s);

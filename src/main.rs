@@ -512,17 +512,17 @@ fn cmd_device() -> Result<()> {
     Ok(())
 }
 
-/// 规范化用户输入的域名：小写、去掉协议/路径/前导点
-fn normalize_domain(raw: &str) -> String {
+/// 规范化用户输入的域名：小写、去掉协议/路径/端口，再按规则的域名校验逻辑处理
+fn normalize_domain(raw: &str) -> Option<String> {
     let s = raw.trim().to_lowercase();
     let s = s
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(&s)
         .to_string();
-    let s = s.split('/').next().unwrap_or("").to_string();
-    let s = s.split(':').next().unwrap_or("").to_string();
-    s.trim_start_matches('.').to_string()
+    let s = s.split('/').next().unwrap_or("");
+    let s = s.split(':').next().unwrap_or("");
+    rules::normalize_domain(s)
 }
 
 async fn cmd_domain_list(action: DirectAction, is_direct: bool) -> Result<()> {
@@ -550,10 +550,7 @@ async fn cmd_domain_list(action: DirectAction, is_direct: bool) -> Result<()> {
             let list = if is_direct { &mut cfg.direct_domains } else { &mut cfg.proxy_domains };
             let mut added = Vec::new();
             for raw in &domains {
-                let d = normalize_domain(raw);
-                if d.is_empty() || d.contains(char::is_whitespace) {
-                    bail!("无效域名：{raw}");
-                }
+                let d = normalize_domain(raw).ok_or_else(|| anyhow!("无效域名：{raw}"))?;
                 if !list.contains(&d) {
                     list.push(d.clone());
                     added.push(d);
@@ -573,7 +570,9 @@ async fn cmd_domain_list(action: DirectAction, is_direct: bool) -> Result<()> {
             let list = if is_direct { &mut cfg.direct_domains } else { &mut cfg.proxy_domains };
             let mut removed = Vec::new();
             for raw in &domains {
-                let d = normalize_domain(raw);
+                let Some(d) = normalize_domain(raw) else {
+                    continue;
+                };
                 if let Some(pos) = list.iter().position(|x| *x == d) {
                     list.remove(pos);
                     removed.push(d);
