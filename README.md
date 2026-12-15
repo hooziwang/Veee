@@ -49,7 +49,7 @@ veee direct add dmit.io
 veee direct list
 veee direct remove dmit.io
 
-# 批量应用仓库内的直连清单（direct-domains.txt，纯域名每行一个；当前含钉钉相关域名与 agentx.plus）
+# 批量应用仓库内的直连清单（direct-domains.txt，纯域名每行一个；含钉钉及常用服务域名）
 xargs veee direct add < direct-domains.txt
 
 # 手工代理域名（强制走代理，优先于公开规则库）
