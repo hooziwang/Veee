@@ -4,6 +4,7 @@ mod daemon;
 mod ipc;
 mod kernel;
 mod proxy;
+mod rules;
 mod veee_kernel;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -105,6 +106,17 @@ enum Cmd {
         #[command(subcommand)]
         action: DirectAction,
     },
+    /// 管理手工代理域名（强制走代理，优先于公共规则库）
+    #[command(visible_alias = "px")]
+    Proxy {
+        #[command(subcommand)]
+        action: DirectAction,
+    },
+    /// 管理公开分流规则库（默认 Loyalsoldier/clash-rules，每日更新）
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
     /// 内部：后台服务进程
     #[command(hide = true)]
     Daemon,
@@ -112,13 +124,33 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum DirectAction {
-    /// 添加直连域名（后缀匹配，同时覆盖其子域名；如 dmit.io）
+    /// 添加域名（后缀匹配，同时覆盖其子域名；如 dmit.io）
     Add { domains: Vec<String> },
-    /// 移除直连域名（别名 rm）
+    /// 移除域名（别名 rm）
     #[command(visible_alias = "rm")]
     Remove { domains: Vec<String> },
-    /// 列出所有直连域名
+    /// 列出所有域名
     List,
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    /// 从 GitHub 下载/更新公开规则库并缓存（连接中会自动重连生效）
+    Update,
+    /// 查看规则库状态
+    Status,
+    /// 启用公开规则库
+    On,
+    /// 停用公开规则库（仅用手工列表与服务端规则）
+    Off,
+    /// 自动更新开关与时间：veee rules auto [on|off] [--at HH:MM]
+    Auto {
+        /// on 或 off（省略则只查看/修改时间）
+        state: Option<String>,
+        /// 每天更新时间（本地 HH:MM，如 00:00）
+        #[arg(long)]
+        at: Option<String>,
+    },
 }
 
 fn base_of(base: &Option<String>, cfg: &Config) -> String {
@@ -158,7 +190,9 @@ async fn main() -> Result<()> {
         Cmd::Export { line, format } => cmd_export(&base, line, &format).await,
         Cmd::Device => cmd_device(),
         Cmd::ProxyOff => proxy::clear_all(),
-        Cmd::Direct { action } => cmd_direct(action).await,
+        Cmd::Direct { action } => cmd_domain_list(action, true).await,
+        Cmd::Proxy { action } => cmd_domain_list(action, false).await,
+        Cmd::Rules { action } => cmd_rules(action).await,
     }
 }
 
@@ -491,65 +525,238 @@ fn normalize_domain(raw: &str) -> String {
     s.trim_start_matches('.').to_string()
 }
 
-async fn cmd_direct(action: DirectAction) -> Result<()> {
+async fn cmd_domain_list(action: DirectAction, is_direct: bool) -> Result<()> {
     let mut cfg = Config::load()?;
+    let label = if is_direct { "直连" } else { "代理" };
+    let cmd = if is_direct { "direct" } else { "proxy" };
+    let example = if is_direct { "dmit.io" } else { "example.com" };
     match action {
         DirectAction::List => {
-            if cfg.direct_domains.is_empty() {
-                println!("（未设置直连域名）");
+            let list = if is_direct { &cfg.direct_domains } else { &cfg.proxy_domains };
+            if list.is_empty() {
+                println!("（未设置{label}域名）");
             } else {
-                for d in &cfg.direct_domains {
+                for d in list {
                     println!("{d}");
                 }
-                println!("\n共 {} 个直连域名", cfg.direct_domains.len());
+                println!("\n共 {} 个{label}域名", list.len());
             }
             return Ok(());
         }
         DirectAction::Add { domains } => {
             if domains.is_empty() {
-                bail!("请指定要添加的域名，例如：veee direct add dmit.io");
+                bail!("请指定要添加的域名，例如：veee {cmd} add {example}");
             }
+            let list = if is_direct { &mut cfg.direct_domains } else { &mut cfg.proxy_domains };
             let mut added = Vec::new();
             for raw in &domains {
                 let d = normalize_domain(raw);
                 if d.is_empty() || d.contains(char::is_whitespace) {
                     bail!("无效域名：{raw}");
                 }
-                if !cfg.direct_domains.contains(&d) {
-                    cfg.direct_domains.push(d.clone());
+                if !list.contains(&d) {
+                    list.push(d.clone());
                     added.push(d);
                 }
             }
             if added.is_empty() {
-                println!("这些域名已在直连列表中，无需修改");
+                println!("这些域名已在{label}列表中，无需修改");
                 return Ok(());
             }
             cfg.save()?;
-            println!("已添加直连域名：{}", added.join(", "));
+            println!("已添加{label}域名：{}", added.join(", "));
         }
         DirectAction::Remove { domains } => {
             if domains.is_empty() {
-                bail!("请指定要移除的域名，例如：veee direct remove dmit.io");
+                bail!("请指定要移除的域名，例如：veee {cmd} remove {example}");
             }
+            let list = if is_direct { &mut cfg.direct_domains } else { &mut cfg.proxy_domains };
             let mut removed = Vec::new();
             for raw in &domains {
                 let d = normalize_domain(raw);
-                if let Some(pos) = cfg.direct_domains.iter().position(|x| *x == d) {
-                    cfg.direct_domains.remove(pos);
+                if let Some(pos) = list.iter().position(|x| *x == d) {
+                    list.remove(pos);
                     removed.push(d);
                 }
             }
             if removed.is_empty() {
-                println!("直连列表中没有这些域名，无需修改");
+                println!("{label}列表中没有这些域名，无需修改");
                 return Ok(());
             }
             cfg.save()?;
-            println!("已移除直连域名：{}", removed.join(", "));
+            println!("已移除{label}域名：{}", removed.join(", "));
         }
     }
     // 正在连接时立即重连，让新规则生效
     if let Err(e) = reconnect_if_connected().await {
         println!("提示：重连失败（{e}），可手动执行 veee connect 使规则生效");
+    }
+    Ok(())
+}
+
+async fn cmd_rules(action: RulesAction) -> Result<()> {
+    match action {
+        RulesAction::Update => {
+            println!("正在下载公开规则库（Loyalsoldier/clash-rules）…");
+            if ipc::ping().await {
+                let v = ipc::call(
+                    "rules_update",
+                    Some(serde_json::json!({ "apply": true })),
+                )
+                .await?;
+                println!(
+                    "规则库已更新：直连域名 {} 条 / 代理域名 {} 条 / 直连 IP {} 条",
+                    v["direct_domains"], v["proxy_domains"], v["direct_ips"]
+                );
+                if v["reconnected"].as_bool().unwrap_or(false) {
+                    println!("已重新连接，新规则已生效");
+                } else if let Some(e) = v["reconnect_error"].as_str() {
+                    println!("提示：重连失败（{e}），可手动执行 veee connect 使规则生效");
+                } else {
+                    println!("当前未连接，新规则将在下次连接时生效");
+                }
+            } else {
+                let data = rules::update().await?;
+                println!(
+                    "规则库已更新：直连域名 {} 条 / 代理域名 {} 条 / 直连 IP {} 条",
+                    data.direct_domains.len(),
+                    data.proxy_domains.len(),
+                    data.direct_ips.len()
+                );
+                println!("后台服务未运行，新规则将在下次连接时生效");
+            }
+        }
+        RulesAction::Status => {
+            let cfg = Config::load()?;
+            let data = rules::load()?;
+            println!(
+                "公开规则库  : {}",
+                if cfg.rules_enabled { "已启用" } else { "已停用" }
+            );
+            if cfg.rules_auto_update {
+                match rules::parse_hhmm(&cfg.rules_update_at) {
+                    Some((h, m)) => {
+                        let now = chrono::Local::now();
+                        let updated_at = data.as_ref().map(|d| d.updated_at).unwrap_or(0);
+                        let sched = rules::last_scheduled_at(now, h, m);
+                        if updated_at < sched.timestamp() as u64 {
+                            println!(
+                                "自动更新    : 开启（每天 {:02}:{:02}，当前待更新）",
+                                h, m
+                            );
+                        } else {
+                            let next = rules::next_scheduled_at(now, h, m);
+                            println!(
+                                "自动更新    : 开启（每天 {:02}:{:02}，下次 {}）",
+                                h,
+                                m,
+                                next.format("%m-%d %H:%M")
+                            );
+                        }
+                    }
+                    None => println!(
+                        "自动更新    : 开启（时间格式无效：{}，应为 HH:MM）",
+                        cfg.rules_update_at
+                    ),
+                }
+            } else {
+                println!("自动更新    : 关闭");
+            }
+            println!(
+                "更新生效    : {}",
+                if cfg.rules_auto_apply {
+                    "更新后自动重连"
+                } else {
+                    "下次连接时生效"
+                }
+            );
+            match data {
+                None => {
+                    println!("尚未下载，请运行：veee rules update");
+                }
+                Some(d) => {
+                    let dt = chrono::DateTime::from_timestamp(d.updated_at as i64, 0)
+                        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_else(|| "-".into());
+                    println!("更新时间    : {dt}");
+                    println!("来源        : Loyalsoldier/clash-rules (GitHub)");
+                    println!("直连域名    : {} 条", d.direct_domains.len());
+                    println!("代理域名    : {} 条", d.proxy_domains.len());
+                    println!("直连 IP     : {} 条", d.direct_ips.len());
+                    println!("代理 IP     : {} 条", d.proxy_ips.len());
+                    if !d.raw_counts.is_empty() {
+                        let raw: Vec<String> = d
+                            .raw_counts
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        println!("原始条目    : {}", raw.join(", "));
+                    }
+                    println!("缓存文件    : {}", rules::cache_path().display());
+                }
+            }
+            println!("手工直连    : {} 条（veee direct list）", cfg.direct_domains.len());
+            println!("手工代理    : {} 条（veee proxy list）", cfg.proxy_domains.len());
+        }
+        RulesAction::On | RulesAction::Off => {
+            let on = matches!(action, RulesAction::On);
+            let mut cfg = Config::load()?;
+            cfg.rules_enabled = on;
+            cfg.save()?;
+            println!("公开规则库已{}", if on { "启用" } else { "停用" });
+            if let Err(e) = reconnect_if_connected().await {
+                println!("提示：重连失败（{e}），可手动执行 veee connect 使规则生效");
+            }
+        }
+        RulesAction::Auto { state, at } => {
+            let mut cfg = Config::load()?;
+            let mut changed = false;
+            if let Some(s) = state.as_deref() {
+                match s.to_ascii_lowercase().as_str() {
+                    "on" | "enable" | "true" => {
+                        cfg.rules_auto_update = true;
+                        changed = true;
+                    }
+                    "off" | "disable" | "false" => {
+                        cfg.rules_auto_update = false;
+                        changed = true;
+                    }
+                    other => bail!(
+                        "无效参数：{other}（用法：veee rules auto on|off [--at HH:MM]）"
+                    ),
+                }
+            }
+            if let Some(t) = at.as_deref() {
+                let (h, m) = rules::parse_hhmm(t)
+                    .ok_or_else(|| anyhow!("无效时间：{t}（格式应为 HH:MM，如 00:00）"))?;
+                cfg.rules_update_at = format!("{h:02}:{m:02}");
+                changed = true;
+            }
+            if changed {
+                cfg.save()?;
+                println!(
+                    "自动更新已设置为：{}，每天 {}",
+                    if cfg.rules_auto_update { "开启" } else { "关闭" },
+                    cfg.rules_update_at
+                );
+                println!("后台服务会在 1 分钟内按新配置执行（无需重启）");
+            } else {
+                println!(
+                    "自动更新    : {}",
+                    if cfg.rules_auto_update { "开启" } else { "关闭" }
+                );
+                println!("更新时间    : 每天 {}", cfg.rules_update_at);
+                println!(
+                    "更新生效    : {}",
+                    if cfg.rules_auto_apply {
+                        "更新后自动重连"
+                    } else {
+                        "下次连接时生效"
+                    }
+                );
+                println!("配置文件    : {}", Config::path().display());
+            }
+        }
     }
     Ok(())
 }
@@ -566,7 +773,7 @@ async fn reconnect_if_connected() -> Result<()> {
     let cfg = Config::load()?;
     let mode = cfg.last_mode.clone().unwrap_or_else(|| "smart".into());
     ipc::call("connect", Some(serde_json::json!({ "mode": mode }))).await?;
-    println!("已重新连接，直连规则已生效");
+    println!("已重新连接，分流规则已生效");
     Ok(())
 }
 

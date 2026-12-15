@@ -164,6 +164,8 @@ impl VeeeKernel {
         pac: Option<&crate::api::Pac>,
         api_host: &str,
         extra_direct: &[String],
+        extra_proxy: &[String],
+        rules: Option<&crate::rules::RuleData>,
         socks_port: u16,
         http_port: u16,
     ) -> Result<()> {
@@ -179,15 +181,104 @@ impl VeeeKernel {
                 pac.map(|p| &p.proxy).unwrap_or(&empty),
             )
         };
-        // 本机直连域名优先级最高：用户额外指定的直连域名放最前，
-        // 随后是 API 域名和服务端下发的直连规则。
+        // 优先级：手工直连 > 手工代理 > API 域名 / 服务端规则 > 公开规则库。
+        // 内核在同一域名同时命中直连和代理列表时优先直连，因此要让手工代理
+        // 覆盖公共直连规则，必须在提交前把被手工代理命中的直连条目剔除。
+        use std::collections::HashSet;
+        let manual_direct: HashSet<String> = extra_direct
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let manual_proxy: HashSet<String> = extra_proxy
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        fn covered_by(d: &str, set: &HashSet<String>) -> bool {
+            if set.contains(d) {
+                return true;
+            }
+            let mut rest = d;
+            while let Some((_, r)) = rest.split_once('.') {
+                if set.contains(r) {
+                    return true;
+                }
+                rest = r;
+            }
+            false
+        }
+        // 手工代理域名会屏蔽所有覆盖它的直连后缀（包括公共直连库里的父域，
+        // 如手工代理 myip.ipip.net 会屏蔽公共直连规则 ipip.net）；
+        // 但手工直连域名优先级最高，被手工直连覆盖的代理域名不屏蔽。
+        let mut blocked_direct: HashSet<String> = HashSet::new();
+        for p in &manual_proxy {
+            if covered_by(p, &manual_direct) {
+                continue;
+            }
+            let mut rest = p.as_str();
+            loop {
+                blocked_direct.insert(rest.to_string());
+                match rest.split_once('.') {
+                    Some((_, r)) => rest = r,
+                    None => break,
+                }
+            }
+        }
+
         let mut direct_parts: Vec<String> = Vec::new();
         direct_parts.extend(extra_direct.iter().filter(|s| !s.is_empty()).cloned());
         if !api_host.is_empty() {
             direct_parts.push(api_host.to_string());
         }
-        direct_parts.extend(direct.suffix.iter().cloned());
+        for d in direct.suffix.iter() {
+            if blocked_direct.contains(d) && !covered_by(d, &manual_direct) {
+                continue;
+            }
+            direct_parts.push(d.clone());
+        }
+        if let Some(r) = rules {
+            for d in &r.direct_domains {
+                if blocked_direct.contains(d) && !covered_by(d, &manual_direct) {
+                    continue;
+                }
+                direct_parts.push(d.clone());
+            }
+        }
         let direct_domains = direct_parts.join(",");
+
+        let mut proxy_parts: Vec<String> = Vec::new();
+        proxy_parts.extend(extra_proxy.iter().filter(|s| !s.is_empty()).cloned());
+        for d in proxy.suffix.iter() {
+            if covered_by(d, &manual_direct) {
+                continue;
+            }
+            proxy_parts.push(d.clone());
+        }
+        if let Some(r) = rules {
+            for d in &r.proxy_domains {
+                if covered_by(d, &manual_direct) {
+                    continue;
+                }
+                proxy_parts.push(d.clone());
+            }
+        }
+        let proxy_domains = proxy_parts.join(",");
+
+        let mut direct_ip_parts: Vec<String> = Vec::new();
+        direct_ip_parts.extend(direct.ip.iter().cloned());
+        if let Some(r) = rules {
+            direct_ip_parts.extend(r.direct_ips.iter().cloned());
+        }
+        let direct_ips = direct_ip_parts.join(",");
+
+        let mut proxy_ip_parts: Vec<String> = Vec::new();
+        proxy_ip_parts.extend(proxy.ip.iter().cloned());
+        if let Some(r) = rules {
+            proxy_ip_parts.extend(r.proxy_ips.iter().cloned());
+        }
+        let proxy_ips = proxy_ip_parts.join(",");
+
         let body = serde_json::json!({
             "type": node.proto,
             "address": node.server(),
@@ -201,9 +292,9 @@ impl VeeeKernel {
             "insecure": node.insecure,
             "dnsServers": "8.8.8.8",
             "directDomains": direct_domains,
-            "directIPs": direct.ip.join(","),
-            "proxyDomains": proxy.suffix.join(","),
-            "proxyIPs": proxy.ip.join(","),
+            "directIPs": direct_ips,
+            "proxyDomains": proxy_domains,
+            "proxyIPs": proxy_ips,
             "localSocksPort": socks_port,
             "localHttpPort": http_port,
             "reverse": false,

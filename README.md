@@ -52,6 +52,23 @@ veee direct remove dmit.io
 # 批量应用仓库内的直连清单（direct-domains.txt，纯域名每行一个；当前为钉钉相关域名）
 xargs veee direct add < direct-domains.txt
 
+# 手工代理域名（强制走代理，优先于公开规则库）
+veee proxy add example.com
+veee proxy list
+veee proxy remove example.com
+
+# 公开分流规则库（默认 Loyalsoldier/clash-rules，每日自动更新）
+veee rules update    # 手动下载/更新规则库并缓存（连接中会自动重连生效）
+veee rules status    # 查看规则条数、更新时间与下次自动更新时间
+veee rules on        # 启用公开规则库（默认启用）
+veee rules off       # 停用（仅用手工列表与服务端规则）
+
+# 自动更新（默认开启：每天 00:00，由后台服务执行）
+veee rules auto              # 查看自动更新配置
+veee rules auto on           # 开启自动更新
+veee rules auto off          # 关闭自动更新
+veee rules auto --at 03:30   # 修改每天更新时间（本地时间 HH:MM）
+
 # 状态
 veee status
 
@@ -72,11 +89,40 @@ veee device     # 设备指纹
 连接后代理地址：HTTP `127.0.0.1:17890`，SOCKS5 `127.0.0.1:17891`。
 系统代理已自动设置，浏览器无需任何配置。
 
+## 分流规则优先级
+
+`veee rules update` 从 [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)
+下载公开规则库（direct / proxy / gfw / private / cncidr / lancidr）并缓存到
+`~/Library/Application Support/veee-cli/rules.json`，连接时传给 Veee 内核：
+
+1. **手工直连**（`veee direct add`）——最高优先级
+2. **手工代理**（`veee proxy add`）——会屏蔽覆盖它的公共直连后缀
+   （例如手工代理 `myip.ipip.net` 会屏蔽公共直连规则 `ipip.net`）
+3. 服务端下发的规则与 API 域名
+4. **公开规则库**（`veee rules`）
+
+内核在同一域名同时命中直连与代理时优先直连，因此 veee-cli 在提交规则前会
+把与手工代理冲突的直连条目从 `directDomains` 中剔除。
+
+## 规则库配置（config.json）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `rules_enabled` | `true` | 是否启用公开规则库 |
+| `rules_auto_update` | `true` | 后台服务是否每天自动更新规则库 |
+| `rules_update_at` | `"00:00"` | 每天自动更新的本地时间（HH:MM） |
+| `rules_auto_apply` | `true` | 更新成功后自动重连使新规则立即生效；`false` 则下次连接时生效 |
+
+后台服务每分钟重新读取一次配置，直接修改配置文件无需重启 daemon。
+错过的时间点（如机器睡眠/关机）会在下次检查时自动补更；下载失败时保留旧缓存，
+30 分钟后重试。手动 `veee rules update` 与自动更新由后台服务串行执行，不会冲突。
+
 ## 文件位置
 
 | 内容 | 路径 |
 |---|---|
 | 配置（token、设备指纹） | `~/Library/Application Support/veee-cli/config.json`（600） |
+| 公开规则库缓存 | `~/Library/Application Support/veee-cli/rules.json` |
 | IPC socket | `~/Library/Application Support/veee-cli/daemon.sock` |
 | 内核 | `~/.local/share/veee-cli/{Veee,geoip.dat,geosite.dat}` |
 | launchd 服务 | `~/Library/LaunchAgents/com.veee-cli.daemon.plist` |

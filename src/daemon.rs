@@ -13,6 +13,9 @@ use tokio::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+/// 规则库更新互斥锁（手动 `veee rules update` 与后台自动更新共用）
+static RULES_UPDATE_LOCK: Mutex<()> = Mutex::const_new(());
+
 struct State {
     kernel: Option<VeeeKernel>,
     sysproxy: Option<SystemProxy>,
@@ -150,6 +153,71 @@ pub async fn run() -> Result<()> {
         });
     }
 
+    // 规则库自动更新：每分钟检查一次配置与时间点（每次重新读 Config，改配置无需重启）
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut last_attempt: Option<Instant> = None;
+            loop {
+                if let Ok(cfg) = Config::load() {
+                    if cfg.rules_enabled && cfg.rules_auto_update {
+                        match crate::rules::parse_hhmm(&cfg.rules_update_at) {
+                            None => {
+                                log(&format!(
+                                    "rules_update_at 配置无效：{}（应为 HH:MM）",
+                                    cfg.rules_update_at
+                                ));
+                            }
+                            Some((h, m)) => {
+                                let now = chrono::Local::now();
+                                let sched = crate::rules::last_scheduled_at(now, h, m);
+                                let updated_at = crate::rules::load()
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| r.updated_at)
+                                    .unwrap_or(0);
+                                let due = updated_at < sched.timestamp() as u64;
+                                if due {
+                                    // 失败后 30 分钟内不重试
+                                    let backoff_ok = last_attempt
+                                        .map(|t| t.elapsed() >= Duration::from_secs(1800))
+                                        .unwrap_or(true);
+                                    if backoff_ok {
+                                        last_attempt = Some(Instant::now());
+                                        log(&format!(
+                                            "开始自动更新规则库（计划时间 {}）",
+                                            cfg.rules_update_at
+                                        ));
+                                        match update_rules(&st, cfg.rules_auto_apply).await {
+                                            Ok(v) => log(&format!(
+                                                "自动更新规则库成功：直连域名 {} / 代理域名 {} / 直连 IP {}{}",
+                                                v["direct_domains"],
+                                                v["proxy_domains"],
+                                                v["direct_ips"],
+                                                if v["reconnected"].as_bool().unwrap_or(false) {
+                                                    "（已重连生效）"
+                                                } else {
+                                                    "（下次连接生效）"
+                                                }
+                                            )),
+                                            Err(e) => log(&format!(
+                                                "自动更新规则库失败（30 分钟后重试）: {e:#}"
+                                            )),
+                                        }
+                                    }
+                                } else {
+                                    last_attempt = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
+
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -225,6 +293,17 @@ async fn dispatch(req: Request, state: Arc<Mutex<State>>) -> Response {
                 Err(e) => Response::err(format!("{e:#}")),
             }
         }
+        "rules_update" => {
+            let apply = req
+                .args
+                .get("apply")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match update_rules(&state, apply).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(format!("{e:#}")),
+            }
+        }
         "shutdown" => {
             let mut s = state.lock().await;
             disconnect(&mut s, true, false).await;
@@ -233,6 +312,38 @@ async fn dispatch(req: Request, state: Arc<Mutex<State>>) -> Response {
         }
         other => Response::err(format!("未知命令：{other}")),
     }
+}
+
+/// 更新公开规则库；apply=true 且当前已连接时自动重连使新规则生效
+async fn update_rules(state: &Arc<Mutex<State>>, apply: bool) -> Result<Value> {
+    let _guard = RULES_UPDATE_LOCK.lock().await;
+    let data = crate::rules::update().await?;
+    let mut reconnected = false;
+    let mut reconnect_error: Option<String> = None;
+    if apply {
+        let mut s = state.lock().await;
+        if s.conn.is_some() {
+            let mode = Config::load()
+                .map(|c| c.last_mode.unwrap_or_else(|| "smart".into()))
+                .unwrap_or_else(|_| "smart".into());
+            match connect(&mut s, json!({ "mode": mode })).await {
+                Ok(_) => reconnected = true,
+                Err(e) => {
+                    reconnect_error = Some(format!("{e:#}"));
+                    log(&format!("规则库已更新，但自动重连失败: {e:#}"));
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "direct_domains": data.direct_domains.len(),
+        "proxy_domains": data.proxy_domains.len(),
+        "direct_ips": data.direct_ips.len(),
+        "proxy_ips": data.proxy_ips.len(),
+        "updated_at": data.updated_at,
+        "reconnected": reconnected,
+        "reconnect_error": reconnect_error,
+    }))
 }
 
 async fn connect(state: &mut State, args: Value) -> Result<Value> {
@@ -300,6 +411,20 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
         .unwrap_or("")
         .to_string();
 
+    let rules = if cfg.rules_enabled {
+        crate::rules::load_for_connect()
+    } else {
+        None
+    };
+    if let Some(r) = rules.as_ref() {
+        eprintln!(
+            "[daemon] 使用规则库：直连域名 {} / 代理域名 {} / 直连 IP {}",
+            r.direct_domains.len(),
+            r.proxy_domains.len(),
+            r.direct_ips.len()
+        );
+    }
+
     let vbin = veee_kernel::find_veee_kernel(None)?;
     let mut k = VeeeKernel::start(&vbin).await?;
     let ver = k.version().await.unwrap_or_default();
@@ -309,6 +434,8 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
         pac.as_ref(),
         &api_host,
         &cfg.direct_domains,
+        &cfg.proxy_domains,
+        rules.as_ref(),
         socks,
         port,
     )

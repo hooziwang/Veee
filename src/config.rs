@@ -5,7 +5,7 @@ use std::process::Command;
 
 pub const DEFAULT_BASE: &str = "https://cdn.kisslucky.com:9527";
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub token: String,
@@ -34,10 +34,57 @@ pub struct Config {
     /// 额外的本机直连域名（后缀匹配，含子域名，不走代理）
     #[serde(default)]
     pub direct_domains: Vec<String>,
+    /// 手工指定的代理域名（后缀匹配，强制走代理）
+    #[serde(default)]
+    pub proxy_domains: Vec<String>,
+    /// 是否启用公开分流规则库（先用 `veee rules update` 下载）
+    #[serde(default = "default_true")]
+    pub rules_enabled: bool,
+    /// 是否让后台服务自动更新公开规则库
+    #[serde(default = "default_true")]
+    pub rules_auto_update: bool,
+    /// 每天自动更新的本地时间（HH:MM）
+    #[serde(default = "default_update_at")]
+    pub rules_update_at: String,
+    /// 规则库更新成功后是否自动重连使新规则立即生效
+    #[serde(default = "default_true")]
+    pub rules_auto_apply: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            base_url: default_base(),
+            device_id: String::new(),
+            model: String::new(),
+            os_version: String::new(),
+            last_line: None,
+            last_link_key: None,
+            kernel_path: None,
+            mix_port: None,
+            was_connected: false,
+            last_mode: None,
+            direct_domains: Vec::new(),
+            proxy_domains: Vec::new(),
+            rules_enabled: true,
+            rules_auto_update: true,
+            rules_update_at: default_update_at(),
+            rules_auto_apply: true,
+        }
+    }
 }
 
 fn default_base() -> String {
     DEFAULT_BASE.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_at() -> String {
+    "00:00".to_string()
 }
 
 impl Config {
