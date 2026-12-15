@@ -75,8 +75,13 @@ pub fn apply(http_port: u16, socks_port: u16) -> Result<()> {
         let a = run(&["-setwebproxy", svc, "127.0.0.1", &hp]);
         let b = run(&["-setsecurewebproxy", svc, "127.0.0.1", &hp]);
         let c = run(&["-setsocksfirewallproxy", svc, "127.0.0.1", &sp]);
-        if a || b || c {
+        // HTTP 和 HTTPS 代理都必须设置成功才算该服务生效（SOCKS 作为附加项）
+        if a && b {
             ok += 1;
+        } else if a || b || c {
+            eprintln!(
+                "[proxy] 警告：网络服务 {svc} 的 HTTP/HTTPS 代理未全部设置成功（http={a}, https={b}, socks={c}）"
+            );
         }
     }
     if ok == 0 {
