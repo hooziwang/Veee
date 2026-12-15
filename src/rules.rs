@@ -16,7 +16,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -163,7 +163,7 @@ pub fn next_scheduled_at(
 
 /// 下载并更新全部规则源；任一源失败时保留旧缓存不覆盖
 pub async fn update() -> Result<RuleData> {
-    let clients = build_clients()?;
+    let clients = build_clients().await?;
     if clients.is_empty() {
         bail!("无法创建网络客户端");
     }
@@ -234,7 +234,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn build_clients() -> Result<Vec<reqwest::Client>> {
+async fn build_clients() -> Result<Vec<reqwest::Client>> {
     let mut out = Vec::new();
     let port = crate::config::Config::load()
         .ok()
@@ -255,7 +255,15 @@ fn build_clients() -> Result<Vec<reqwest::Client>> {
     };
     // 1) 本地 veee 代理端口在监听时，显式走它（GitHub 需要代理）
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
+    let reachable = matches!(
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            tokio::net::TcpStream::connect(addr)
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    if reachable {
         if let Ok(c) = mk(Some(format!("http://127.0.0.1:{port}")), false) {
             out.push(c);
         }
