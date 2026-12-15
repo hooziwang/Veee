@@ -451,95 +451,105 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
 
     let line = api.pick_line(line_sel.as_deref(), cfg.last_line).await?;
     let node = api.link_begin(line.id, &cfg.model).await?;
+    let link_key = node.link_key.clone();
 
-    let global = mode == "global";
-    let pac = if global {
-        None
-    } else {
-        match api.rules().await {
+    let res: Result<Value> = async {
+        let global = mode == "global";
+        let pac = if global {
+            None
+        } else {
+            match api.rules().await {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("[daemon] 分流规则拉取失败（回退全局）: {e:#}");
+                    None
+                }
+            }
+        };
+        let global = global || pac.is_none();
+        let api_host = cfg
+            .base_url
+            .split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+
+        let rules = if cfg.rules_enabled {
+            crate::rules::load_for_connect()
+        } else {
+            None
+        };
+        if let Some(r) = rules.as_ref() {
+            eprintln!(
+                "[daemon] 使用规则库：直连域名 {} / 代理域名 {} / 直连 IP {}",
+                r.direct_domains.len(),
+                r.proxy_domains.len(),
+                r.direct_ips.len()
+            );
+        }
+
+        let vbin = veee_kernel::find_veee_kernel(None)?;
+        let mut k = VeeeKernel::start(&vbin).await?;
+        let ver = k.version().await.unwrap_or_default();
+        k.connect(
+            &node,
+            global,
+            pac.as_ref(),
+            &api_host,
+            &cfg.direct_domains,
+            &cfg.proxy_domains,
+            rules.as_ref(),
+            socks,
+            port,
+        )
+        .await?;
+        let st = k.status().await.unwrap_or(-1);
+        if st != 1 {
+            let _ = k.stop().await;
+            bail!("内核连接失败（状态 {st}）");
+        }
+
+        let sysproxy = match SystemProxy::set(port, socks) {
             Ok(p) => Some(p),
             Err(e) => {
-                eprintln!("[daemon] 分流规则拉取失败（回退全局）: {e:#}");
+                eprintln!("[daemon] 系统代理设置失败: {e:#}");
                 None
             }
-        }
-    };
-    let global = global || pac.is_none();
-    let api_host = cfg
-        .base_url
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_string();
+        };
 
-    let rules = if cfg.rules_enabled {
-        crate::rules::load_for_connect()
-    } else {
-        None
-    };
-    if let Some(r) = rules.as_ref() {
-        eprintln!(
-            "[daemon] 使用规则库：直连域名 {} / 代理域名 {} / 直连 IP {}",
-            r.direct_domains.len(),
-            r.proxy_domains.len(),
-            r.direct_ips.len()
-        );
+        state.kernel = Some(k);
+        state.sysproxy = sysproxy;
+        state.http_port = port;
+        state.socks_port = socks;
+        state.conn = Some(json!({
+            "line_id": line.id,
+            "line_name": line.display_name(),
+            "node": format!("{}:{}", node.server(), node.server_port()),
+            "mode": if global { "global" } else { "smart" },
+            "since": now_secs(),
+            "kernel_version": ver,
+        }));
+
+        // 记录最近使用的线路、模式和连接状态（供自动重连）
+        cfg.last_line = Some(line.id);
+        cfg.last_link_key = Some(node.link_key.clone());
+        cfg.mix_port = Some(port);
+        cfg.last_mode = Some(if global { "global".into() } else { "smart".into() });
+        cfg.was_connected = true;
+        let _ = cfg.save();
+
+        Ok(state.status())
     }
+    .await;
 
-    let vbin = veee_kernel::find_veee_kernel(None)?;
-    let mut k = VeeeKernel::start(&vbin).await?;
-    let ver = k.version().await.unwrap_or_default();
-    k.connect(
-        &node,
-        global,
-        pac.as_ref(),
-        &api_host,
-        &cfg.direct_domains,
-        &cfg.proxy_domains,
-        rules.as_ref(),
-        socks,
-        port,
-    )
-    .await?;
-    let st = k.status().await.unwrap_or(-1);
-    if st != 1 {
-        let _ = k.stop().await;
-        bail!("内核连接失败（状态 {st}）");
+    if res.is_err() {
+        // 连接失败时结束服务端会话，避免残留占用设备连接数
+        let _ = api.link_end(&link_key).await;
     }
-
-    let sysproxy = match SystemProxy::set(port, socks) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("[daemon] 系统代理设置失败: {e:#}");
-            None
-        }
-    };
-
-    state.kernel = Some(k);
-    state.sysproxy = sysproxy;
-    state.http_port = port;
-    state.socks_port = socks;
-    state.conn = Some(json!({
-        "line_id": line.id,
-        "line_name": line.display_name(),
-        "node": format!("{}:{}", node.server(), node.server_port()),
-        "mode": if global { "global" } else { "smart" },
-        "since": now_secs(),
-        "kernel_version": ver,
-    }));
-
-    // 记录最近使用的线路、模式和连接状态（供自动重连）
-    cfg.last_line = Some(line.id);
-    cfg.last_link_key = Some(node.link_key.clone());
-    cfg.mix_port = Some(port);
-    cfg.last_mode = Some(if global { "global".into() } else { "smart".into() });
-    cfg.was_connected = true;
-    let _ = cfg.save();
-
-    Ok(state.status())
+    res
 }
 
 async fn disconnect(state: &mut State, notify_server: bool, user_requested: bool) -> Result<()> {
