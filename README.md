@@ -49,6 +49,9 @@ veee direct add dmit.io
 veee direct list
 veee direct remove dmit.io
 
+# 批量应用仓库内的直连清单（direct-domains.txt，纯域名每行一个；当前为钉钉相关域名）
+xargs veee direct add < direct-domains.txt
+
 # 状态
 veee status
 
