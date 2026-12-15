@@ -65,6 +65,19 @@ fn decrypt(line: &str) -> Result<Response> {
     serde_json::from_slice(&buf).context("内核响应 JSON 解析失败")
 }
 
+/// Veee 内核 connect 参数
+pub struct ConnectOptions<'a> {
+    pub node: &'a Node,
+    pub global: bool,
+    pub pac: Option<&'a crate::api::Pac>,
+    pub api_host: &'a str,
+    pub extra_direct: &'a [String],
+    pub extra_proxy: &'a [String],
+    pub rules: Option<&'a crate::rules::RuleData>,
+    pub socks_port: u16,
+    pub http_port: u16,
+}
+
 pub struct VeeeKernel {
     child: Child,
     stdin: ChildStdin,
@@ -157,18 +170,18 @@ impl VeeeKernel {
         Ok(v.get("version").and_then(|x| x.as_str()).unwrap_or("?").to_string())
     }
 
-    pub async fn connect(
-        &mut self,
-        node: &Node,
-        global: bool,
-        pac: Option<&crate::api::Pac>,
-        api_host: &str,
-        extra_direct: &[String],
-        extra_proxy: &[String],
-        rules: Option<&crate::rules::RuleData>,
-        socks_port: u16,
-        http_port: u16,
-    ) -> Result<()> {
+    pub async fn connect(&mut self, opts: ConnectOptions<'_>) -> Result<()> {
+        let ConnectOptions {
+            node,
+            global,
+            pac,
+            api_host,
+            extra_direct,
+            extra_proxy,
+            rules,
+            socks_port,
+            http_port,
+        } = opts;
         let empty = crate::api::PacGroup::default();
         let (direct, proxy) = if global {
             (
