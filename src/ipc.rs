@@ -1,9 +1,10 @@
 //! CLI 与后台服务之间的 IPC（Unix domain socket + 每行一个 JSON）。
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -41,8 +42,17 @@ impl Response {
     }
 }
 
+/// IPC 请求的默认响应超时，避免 daemon 异常卡住时 CLI 永久等待
+const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// 向后台服务发送一条命令并等待响应
 pub async fn call(cmd: &str, args: Option<Value>) -> Result<Value> {
+    tokio::time::timeout(CALL_TIMEOUT, call_inner(cmd, args))
+        .await
+        .map_err(|_| anyhow!("后台服务响应超时（{cmd}）"))?
+}
+
+async fn call_inner(cmd: &str, args: Option<Value>) -> Result<Value> {
     let mut stream = UnixStream::connect(socket_path())
         .await
         .context("无法连接后台服务（可能未运行），请先执行 veee start")?;
