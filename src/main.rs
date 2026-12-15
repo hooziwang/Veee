@@ -240,13 +240,32 @@ async fn cmd_disconnect() -> Result<()> {
 }
 
 async fn cmd_status() -> Result<()> {
-    if !ipc::ping().await {
-        println!("后台服务未运行。执行 veee start 或 veee connect 启动。");
-        return Ok(());
+    // 直接发送 status 请求（带超时）：daemon 正忙于重连/更新规则库时，
+    // 800ms 的 ping 探测可能超时，不能据此误报「后台服务未运行」。
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        ipc::call("status", None),
+    )
+    .await
+    {
+        Ok(Ok(st)) => {
+            print_status(&st);
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            if msg.contains("无法连接后台服务") {
+                println!("后台服务未运行。执行 veee start 或 veee connect 启动。");
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        Err(_) => {
+            println!("后台服务响应超时（可能正在重连或更新规则库），请稍后重试。");
+            Ok(())
+        }
     }
-    let st = ipc::call("status", None).await?;
-    print_status(&st);
-    Ok(())
 }
 
 async fn cmd_stop() -> Result<()> {
