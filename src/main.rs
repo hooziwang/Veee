@@ -99,9 +99,26 @@ enum Cmd {
     /// 强制恢复系统代理（异常残留时使用）
     #[command(visible_aliases = ["po", "cleanup"])]
     ProxyOff,
+    /// 管理本机直连域名（这些域名不走代理，直接连接）
+    #[command(visible_alias = "bypass")]
+    Direct {
+        #[command(subcommand)]
+        action: DirectAction,
+    },
     /// 内部：后台服务进程
     #[command(hide = true)]
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum DirectAction {
+    /// 添加直连域名（后缀匹配，同时覆盖其子域名；如 dmit.io）
+    Add { domains: Vec<String> },
+    /// 移除直连域名（别名 rm）
+    #[command(visible_alias = "rm")]
+    Remove { domains: Vec<String> },
+    /// 列出所有直连域名
+    List,
 }
 
 fn base_of(base: &Option<String>, cfg: &Config) -> String {
@@ -141,6 +158,7 @@ async fn main() -> Result<()> {
         Cmd::Export { line, format } => cmd_export(&base, line, &format).await,
         Cmd::Device => cmd_device(),
         Cmd::ProxyOff => proxy::clear_all(),
+        Cmd::Direct { action } => cmd_direct(action).await,
     }
 }
 
@@ -457,6 +475,98 @@ fn cmd_device() -> Result<()> {
     println!("osVersion: {}", cfg.os_version);
     println!("hostname : {}", config::hostname());
     println!("config   : {}", Config::path().display());
+    Ok(())
+}
+
+/// 规范化用户输入的域名：小写、去掉协议/路径/前导点
+fn normalize_domain(raw: &str) -> String {
+    let s = raw.trim().to_lowercase();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(&s)
+        .to_string();
+    let s = s.split('/').next().unwrap_or("").to_string();
+    let s = s.split(':').next().unwrap_or("").to_string();
+    s.trim_start_matches('.').to_string()
+}
+
+async fn cmd_direct(action: DirectAction) -> Result<()> {
+    let mut cfg = Config::load()?;
+    match action {
+        DirectAction::List => {
+            if cfg.direct_domains.is_empty() {
+                println!("（未设置直连域名）");
+            } else {
+                for d in &cfg.direct_domains {
+                    println!("{d}");
+                }
+                println!("\n共 {} 个直连域名", cfg.direct_domains.len());
+            }
+            return Ok(());
+        }
+        DirectAction::Add { domains } => {
+            if domains.is_empty() {
+                bail!("请指定要添加的域名，例如：veee direct add dmit.io");
+            }
+            let mut added = Vec::new();
+            for raw in &domains {
+                let d = normalize_domain(raw);
+                if d.is_empty() || d.contains(char::is_whitespace) {
+                    bail!("无效域名：{raw}");
+                }
+                if !cfg.direct_domains.contains(&d) {
+                    cfg.direct_domains.push(d.clone());
+                    added.push(d);
+                }
+            }
+            if added.is_empty() {
+                println!("这些域名已在直连列表中，无需修改");
+                return Ok(());
+            }
+            cfg.save()?;
+            println!("已添加直连域名：{}", added.join(", "));
+        }
+        DirectAction::Remove { domains } => {
+            if domains.is_empty() {
+                bail!("请指定要移除的域名，例如：veee direct remove dmit.io");
+            }
+            let mut removed = Vec::new();
+            for raw in &domains {
+                let d = normalize_domain(raw);
+                if let Some(pos) = cfg.direct_domains.iter().position(|x| *x == d) {
+                    cfg.direct_domains.remove(pos);
+                    removed.push(d);
+                }
+            }
+            if removed.is_empty() {
+                println!("直连列表中没有这些域名，无需修改");
+                return Ok(());
+            }
+            cfg.save()?;
+            println!("已移除直连域名：{}", removed.join(", "));
+        }
+    }
+    // 正在连接时立即重连，让新规则生效
+    if let Err(e) = reconnect_if_connected().await {
+        println!("提示：重连失败（{e}），可手动执行 veee connect 使规则生效");
+    }
+    Ok(())
+}
+
+/// 后台服务已连接时，按当前线路与模式重连一次以应用最新分流规则
+async fn reconnect_if_connected() -> Result<()> {
+    if !ipc::ping().await {
+        return Ok(());
+    }
+    let st = ipc::call("status", None).await?;
+    if !st["connected"].as_bool().unwrap_or(false) {
+        return Ok(());
+    }
+    let cfg = Config::load()?;
+    let mode = cfg.last_mode.clone().unwrap_or_else(|| "smart".into());
+    ipc::call("connect", Some(serde_json::json!({ "mode": mode }))).await?;
+    println!("已重新连接，直连规则已生效");
     Ok(())
 }
 

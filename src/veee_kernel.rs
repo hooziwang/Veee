@@ -163,6 +163,7 @@ impl VeeeKernel {
         global: bool,
         pac: Option<&crate::api::Pac>,
         api_host: &str,
+        extra_direct: &[String],
         socks_port: u16,
         http_port: u16,
     ) -> Result<()> {
@@ -178,13 +179,15 @@ impl VeeeKernel {
                 pac.map(|p| &p.proxy).unwrap_or(&empty),
             )
         };
-        let direct_domains = if api_host.is_empty() {
-            direct.suffix.join(",")
-        } else if direct.suffix.is_empty() {
-            api_host.to_string()
-        } else {
-            format!("{api_host},{}", direct.suffix.join(","))
-        };
+        // 本机直连域名优先级最高：用户额外指定的直连域名放最前，
+        // 随后是 API 域名和服务端下发的直连规则。
+        let mut direct_parts: Vec<String> = Vec::new();
+        direct_parts.extend(extra_direct.iter().filter(|s| !s.is_empty()).cloned());
+        if !api_host.is_empty() {
+            direct_parts.push(api_host.to_string());
+        }
+        direct_parts.extend(direct.suffix.iter().cloned());
+        let direct_domains = direct_parts.join(",");
         let body = serde_json::json!({
             "type": node.proto,
             "address": node.server(),

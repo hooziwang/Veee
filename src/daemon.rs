@@ -303,8 +303,16 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
     let vbin = veee_kernel::find_veee_kernel(None)?;
     let mut k = VeeeKernel::start(&vbin).await?;
     let ver = k.version().await.unwrap_or_default();
-    k.connect(&node, global, pac.as_ref(), &api_host, socks, port)
-        .await?;
+    k.connect(
+        &node,
+        global,
+        pac.as_ref(),
+        &api_host,
+        &cfg.direct_domains,
+        socks,
+        port,
+    )
+    .await?;
     let st = k.status().await.unwrap_or(-1);
     if st != 1 {
         let _ = k.stop().await;

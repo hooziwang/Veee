@@ -31,6 +31,9 @@ pub struct Config {
     /// 上次使用的分流模式（smart/global）
     #[serde(default)]
     pub last_mode: Option<String>,
+    /// 额外的本机直连域名（后缀匹配，含子域名，不走代理）
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
 }
 
 fn default_base() -> String {

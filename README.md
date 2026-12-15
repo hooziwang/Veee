@@ -44,6 +44,11 @@ veee connect --line 香港
 veee connect --line 397 --mode global
 veee connect --port 17890
 
+# 本机直连域名（不走代理，后缀匹配含子域名；连接中修改会自动重连生效）
+veee direct add dmit.io
+veee direct list
+veee direct remove dmit.io
+
 # 状态
 veee status
 
