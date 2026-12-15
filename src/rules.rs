@@ -265,18 +265,16 @@ async fn build_clients() -> Result<Vec<reqwest::Client>> {
         Ok(Ok(_))
     );
     let mut explicit_proxy = false;
-    if reachable {
-        if let Ok(c) = mk(Some(format!("http://127.0.0.1:{port}")), false) {
+    if reachable
+        && let Ok(c) = mk(Some(format!("http://127.0.0.1:{port}")), false) {
             out.push(c);
             explicit_proxy = true;
         }
-    }
     // 2) 遵循环境变量 / 系统代理（已显式配置本地代理时跳过，避免重复尝试同一路径）
-    if !explicit_proxy {
-        if let Ok(c) = mk(None, false) {
+    if !explicit_proxy
+        && let Ok(c) = mk(None, false) {
             out.push(c);
         }
-    }
     // 3) 直连（镜像站 cdn.jsdelivr.net 有时国内可直连）
     if let Ok(c) = mk(None, true) {
         out.push(c);

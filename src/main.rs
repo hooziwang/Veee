@@ -473,11 +473,10 @@ async fn cmd_lines(base: &Option<String>, json: bool) -> Result<()> {
         .max(6);
     let country_w = 4;
     println!(
-        "{} {} {} {}",
+        "{} {} {} 标记",
         pad("ID", id_w),
         pad("线路", name_w),
-        pad("地区", country_w),
-        "标记"
+        pad("地区", country_w)
     );
     for l in &lines {
         let mut marks = Vec::new();
@@ -511,11 +510,9 @@ async fn cmd_export(base: &Option<String>, line: Option<String>, format: &str) -
         ipc::call("status", None),
     )
     .await
-    {
-        if st["connected"].as_bool().unwrap_or(false) {
+        && st["connected"].as_bool().unwrap_or(false) {
             bail!("当前已连接 veee，导出节点会打断正在使用的连接；请先执行 veee disconnect 再导出");
         }
-    }
     let api = api_of(&cfg, &base_of(base, &cfg))?;
     let line = api.pick_line(line.as_deref(), cfg.last_line).await?;
     let node = api.link_begin(line.id, &cfg.model).await?;

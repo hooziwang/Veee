@@ -5,7 +5,7 @@
 //! 通过 RAII（Drop）保证正常退出时恢复；进程被信号终止时由 main 里的
 //! 信号处理兜底。
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::process::Command;
 
 pub struct SystemProxy {
@@ -120,62 +120,3 @@ pub fn clear_all() -> Result<()> {
     Ok(())
 }
 
-/// 检查是否有代理残留（指向本地但端口无人监听）
-pub fn detect_stale() -> Option<u16> {
-    let out = Command::new("networksetup")
-        .args(["-getwebproxy", "Wi-Fi"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let enabled = text.lines().any(|l| l.trim() == "Enabled: Yes");
-    let port = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Port: "))
-        .and_then(|p| p.parse::<u16>().ok());
-    if enabled {
-        port
-    } else {
-        None
-    }
-}
-
-/// 等待 Ctrl+C / SIGTERM / SIGHUP
-pub async fn wait_for_exit() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).ok();
-        let mut hup = signal(SignalKind::hangup()).ok();
-        let mut int = signal(SignalKind::interrupt()).ok();
-        let fut_term = async {
-            if let Some(s) = term.as_mut() {
-                s.recv().await;
-            } else {
-                std::future::pending::<()>().await
-            }
-        };
-        let fut_hup = async {
-            if let Some(s) = hup.as_mut() {
-                s.recv().await;
-            } else {
-                std::future::pending::<()>().await
-            }
-        };
-        let fut_int = async {
-            if let Some(s) = int.as_mut() {
-                s.recv().await;
-            } else {
-                std::future::pending::<()>().await
-            }
-        };
-        tokio::select! {
-            _ = fut_int => {},
-            _ = fut_term => {},
-            _ = fut_hup => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}

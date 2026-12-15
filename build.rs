@@ -27,14 +27,13 @@ fn main() {
 /// 0.1.0 -> 0.1.1
 fn bump_patch(v: &str) -> String {
     let parts: Vec<&str> = v.split('.').collect();
-    if parts.len() == 3 {
-        if let (Ok(a), Ok(b), Ok(c)) = (
+    if parts.len() == 3
+        && let (Ok(a), Ok(b), Ok(c)) = (
             parts[0].parse::<u64>(),
             parts[1].parse::<u64>(),
             parts[2].parse::<u64>(),
         ) {
             return format!("{a}.{b}.{}", c + 1);
         }
-    }
     "0.1.0".to_string()
 }

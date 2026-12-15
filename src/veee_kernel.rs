@@ -332,17 +332,13 @@ impl VeeeKernel {
         // 轮询 status 直到就绪（最多 12 秒）
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         loop {
-            match self
+            if let Ok(v) = self
                 .call_with_timeout("status", None, Duration::from_secs(2))
-                .await
-            {
-                Ok(v) => {
-                    let st = v.get("status").and_then(|x| x.as_i64()).unwrap_or(-1);
-                    if st == 1 {
-                        return Ok(());
-                    }
+                .await {
+                let st = v.get("status").and_then(|x| x.as_i64()).unwrap_or(-1);
+                if st == 1 {
+                    return Ok(());
                 }
-                Err(_) => {}
             }
             if tokio::time::Instant::now() > deadline {
                 bail!("内核连接超时（status 未就绪）");
@@ -424,13 +420,11 @@ pub fn find_veee_kernel(explicit: Option<&str>) -> Result<PathBuf> {
                     for res in ["geoip.dat", "geosite.dat"] {
                         let from = src_dir.join(res);
                         let to = dest.parent().map(|d| d.join(res));
-                        if from.is_file() {
-                            if let Some(to) = to {
-                                if !to.is_file() {
+                        if from.is_file()
+                            && let Some(to) = to
+                                && !to.is_file() {
                                     let _ = std::fs::copy(&from, &to);
                                 }
-                            }
-                        }
                     }
                 }
                 if std::fs::copy(src, &dest).is_ok() {

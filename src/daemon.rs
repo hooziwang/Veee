@@ -119,15 +119,14 @@ pub async fn run() -> Result<()> {
                 tokio::time::sleep(Duration::from_secs(8)).await;
                 let mut s = st.lock().await;
                 // 系统代理被外部重置（系统网络事件/VPN 状态变化等）→ 自动恢复
-                if s.conn.is_some() {
-                    if let Some(p) = s.sysproxy.as_ref() {
+                if s.conn.is_some()
+                    && let Some(p) = s.sysproxy.as_ref() {
                         let (hp, sp) = p.info();
                         if !crate::proxy::is_active(hp) {
                             log("检测到系统代理被外部关闭，正在恢复");
                             let _ = crate::proxy::apply(hp, sp);
                         }
                     }
-                }
                 let dead = match s.kernel.as_mut() {
                     Some(k) => !k.is_alive(),
                     None => false,
@@ -177,8 +176,8 @@ pub async fn run() -> Result<()> {
             let mut last_attempt: Option<Instant> = None;
             let mut last_invalid_at: Option<String> = None;
             loop {
-                if let Ok(cfg) = Config::load() {
-                    if cfg.rules_enabled && cfg.rules_auto_update {
+                if let Ok(cfg) = Config::load()
+                    && cfg.rules_enabled && cfg.rules_auto_update {
                         match crate::rules::parse_hhmm(&cfg.rules_update_at) {
                             None => {
                                 if last_invalid_at.as_deref()
@@ -236,7 +235,6 @@ pub async fn run() -> Result<()> {
                             }
                         }
                     }
-                }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
@@ -274,7 +272,7 @@ pub async fn run() -> Result<()> {
     {
         let mut s = state.lock().await;
         // 退出清理不改变 was_connected，供重启后自动重连
-        disconnect(&mut s, true, false).await;
+        let _ = disconnect(&mut s, true, false).await;
     }
     let _ = std::fs::remove_file(&sock);
     Ok(())
@@ -330,7 +328,7 @@ async fn dispatch(req: Request, state: Arc<Mutex<State>>) -> Response {
         }
         "shutdown" => {
             let mut s = state.lock().await;
-            disconnect(&mut s, true, false).await;
+            let _ = disconnect(&mut s, true, false).await;
             eprintln!("[daemon] shutdown 命令，退出");
             std::process::exit(0);
         }
@@ -559,11 +557,11 @@ async fn disconnect(state: &mut State, notify_server: bool, user_requested: bool
     state.sysproxy = None;
     state.conn = None;
 
-    if notify_server {
-        if let Ok(cfg) = Config::load() {
-            if let Some(key) = cfg.last_link_key.as_deref() {
-                if !cfg.token.is_empty() {
-                    if let Ok(api) = Api::new(
+    if notify_server
+        && let Ok(cfg) = Config::load()
+            && let Some(key) = cfg.last_link_key.as_deref()
+                && !cfg.token.is_empty()
+                    && let Ok(api) = Api::new(
                         &cfg.base_url,
                         &cfg.device_id,
                         &cfg.os_version,
@@ -571,18 +569,13 @@ async fn disconnect(state: &mut State, notify_server: bool, user_requested: bool
                     ) {
                         let _ = api.link_end(key).await;
                     }
-                }
-            }
-        }
-    }
 
     // 用户主动断开 → 关闭自动重连；进程信号退出（更新/崩溃）→ 保留标记
-    if user_requested {
-        if let Ok(mut cfg) = Config::load() {
+    if user_requested
+        && let Ok(mut cfg) = Config::load() {
             cfg.was_connected = false;
             let _ = cfg.save();
         }
-    }
     Ok(())
 }
 

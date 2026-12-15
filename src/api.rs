@@ -208,11 +208,10 @@ impl Api {
             .header("deviceId", &self.device_id)
             .header("osV", &self.os_version)
             .json(&body);
-        if let Some(token) = &self.token {
-            if !token.is_empty() {
+        if let Some(token) = &self.token
+            && !token.is_empty() {
                 req = req.header("Authorization", token);
             }
-        }
         let resp = req.send().await.with_context(|| format!("请求 {path} 失败"))?;
         let status = resp.status();
         let bytes = resp.bytes().await?;
@@ -321,21 +320,19 @@ impl Api {
     pub async fn pick_line(&self, sel: Option<&str>, last: Option<u64>) -> Result<Line> {
         let lines = self.lines().await?;
         if let Some(s) = sel {
-            if let Ok(id) = s.parse::<u64>() {
-                if let Some(l) = lines.iter().find(|l| l.id == id) {
+            if let Ok(id) = s.parse::<u64>()
+                && let Some(l) = lines.iter().find(|l| l.id == id) {
                     return Ok(l.clone());
                 }
-            }
             if let Some(l) = lines.iter().find(|l| l.display_name().contains(s)) {
                 return Ok(l.clone());
             }
             bail!("找不到线路：{s}");
         }
-        if let Some(last) = last {
-            if let Some(l) = lines.iter().find(|l| l.id == last) {
+        if let Some(last) = last
+            && let Some(l) = lines.iter().find(|l| l.id == last) {
                 return Ok(l.clone());
             }
-        }
         lines
             .iter()
             .find(|l| l.auto && l.recommend)
