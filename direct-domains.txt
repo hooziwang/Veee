@@ -24,3 +24,11 @@ fluxapi.vip
 apiconnect.lol
 988665.xyz
 deepseek.com
+volcengine.com
+volcengine.cn
+volccdn.com
+volces.com
+byteoc.com
+vengine.bytedance.net
+vengine-console.bytedance.net
+rangers.bytedance.net
