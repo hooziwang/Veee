@@ -161,8 +161,22 @@ fn api_of(cfg: &Config, base: &str) -> Result<Api> {
     Api::new(base, &cfg.device_id, &cfg.os_version, Some(cfg.token.clone()))
 }
 
+#[cfg(windows)]
+fn init_windows_console() {
+    // rpassword 等组件直接向控制台写入 UTF-8 字节，Windows PowerShell 默认
+    // 代码页是 GBK(936)，会把中文提示显示成乱码；切到 UTF-8(65001) 修复。
+    unsafe extern "system" {
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+    unsafe {
+        SetConsoleOutputCP(65001);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    init_windows_console();
     #[cfg(unix)]
     unsafe {
         // 让 `veee lines | head` 之类的管道提前关闭时不 panic
