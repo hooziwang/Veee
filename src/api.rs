@@ -151,6 +151,38 @@ impl Node {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct PacNode {
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(rename = "speedTest", default)]
+    pub speed_test: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct PacLinkInfo {
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(rename = "linkKey", default)]
+    pub link_key: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct PacGroup {
     #[serde(default)]
     pub suffix: Vec<String>,
@@ -198,16 +230,32 @@ impl Api {
     }
 
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        let mut req = self
-            .client
-            .post(format!("{}{}", self.base, path))
-            .header("os", "Mac")
-            .header("clientVersion", CLIENT_VERSION)
-            .header("appId", APP_ID)
-            .header("channelId", CHANNEL_ID)
-            .header("deviceId", &self.device_id)
-            .header("osV", &self.os_version)
-            .json(&body);
+        self.post_with_os(path, body, false).await
+    }
+
+    /// 浏览器扩展（Pac）接口使用的请求头
+    async fn post_pac(&self, path: &str, body: Value) -> Result<Value> {
+        self.post_with_os(path, body, true).await
+    }
+
+    async fn post_with_os(&self, path: &str, body: Value, pac: bool) -> Result<Value> {
+        let mut req = self.client.post(format!("{}{}", self.base, path));
+        if pac {
+            req = req
+                .header("os", "Pac")
+                .header("clientVersion", "3.3")
+                .header("appId", "com.veee")
+                .header("channelId", "pac-googlePlay")
+                .header("osV", "1.0");
+        } else {
+            req = req
+                .header("os", "Mac")
+                .header("clientVersion", CLIENT_VERSION)
+                .header("appId", APP_ID)
+                .header("channelId", CHANNEL_ID)
+                .header("osV", &self.os_version);
+        }
+        let mut req = req.header("deviceId", &self.device_id).json(&body);
         if let Some(token) = &self.token
             && !token.is_empty() {
                 req = req.header("Authorization", token);
@@ -314,6 +362,76 @@ impl Api {
             )
             .await;
         Ok(())
+    }
+
+    // ---------- 浏览器扩展（Pac）协议：无需官方内核的 HTTPS 代理入口 ----------
+
+    /// 获取某条线路的节点列表（扩展用这些节点拼出 linkStart 的 speed 参数）
+    pub async fn pac_link_node(
+        &self,
+        line_id: u64,
+        model: &str,
+        os: &str,
+        os_version: &str,
+    ) -> Result<Vec<PacNode>> {
+        let v = self
+            .post_pac(
+                "/Pac/linkNode",
+                serde_json::json!({
+                    "lineId": line_id,
+                    "model": model,
+                    "platform": "BROWSER",
+                    "os": os,
+                    "deviceId": self.device_id,
+                    "osVersion": os_version
+                }),
+            )
+            .await?;
+        let bean = v.get("bean").cloned().unwrap_or(Value::Null);
+        if !bean.is_array() {
+            bail!("linkNode 无节点信息");
+        }
+        serde_json::from_value(bean).context("linkNode 节点格式错误")
+    }
+
+    /// 申请上游 HTTPS 代理入口（返回 domain/port/username/password）
+    pub async fn pac_link_start(&self, speed: &str) -> Result<PacLinkInfo> {
+        let v = self
+            .post_pac(
+                "/Pac/linkStart",
+                serde_json::json!({ "speed": speed, "deviceId": self.device_id }),
+            )
+            .await?;
+        let bean = v.get("bean").cloned().unwrap_or(Value::Null);
+        if !bean.is_object() {
+            bail!("linkStart 无代理信息");
+        }
+        serde_json::from_value(bean).context("linkStart 返回格式错误")
+    }
+
+    /// 结束本次 link 会话
+    pub async fn pac_link_end(&self) -> Result<()> {
+        let _ = self
+            .post_pac(
+                "/Pac/linkEnd",
+                serde_json::json!({ "deviceId": self.device_id }),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// 扩展的智能分流域名列表（需要走代理的后缀）
+    pub async fn pac_rules(&self) -> Result<Vec<String>> {
+        let v = self
+            .post_pac("/Pac/rule", Value::Object(Default::default()))
+            .await?;
+        let data = v
+            .get("bean")
+            .and_then(|b| b.get("data"))
+            .and_then(|d| d.as_str())
+            .ok_or_else(|| anyhow!("Pac/rule 响应缺少 data"))?;
+        let list: Vec<String> = serde_json::from_str(data).context("Pac/rule 格式错误")?;
+        Ok(list)
     }
 
     /// 选择线路：参数 > 上次使用 > 推荐/自动 > 第一条

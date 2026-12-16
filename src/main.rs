@@ -1,11 +1,11 @@
 mod api;
 mod config;
 mod daemon;
+mod engine;
 mod ipc;
 mod kernel;
 mod proxy;
 mod rules;
-mod veee_kernel;
 
 use anyhow::{anyhow, bail, Context, Result};
 use api::{Api, Line, Node};
@@ -176,7 +176,14 @@ async fn main() -> Result<()> {
         Cmd::Status => cmd_status().await,
         Cmd::Start => {
             ipc::ensure_daemon().await?;
-            println!("后台服务已启动（launchd 管理，开机自启）");
+            let mgr = if cfg!(target_os = "macos") {
+                "launchd"
+            } else if cfg!(target_os = "linux") {
+                "systemd --user"
+            } else {
+                "后台进程"
+            };
+            println!("后台服务已启动（{mgr} 管理）");
             Ok(())
         }
         Cmd::Stop => cmd_stop().await,

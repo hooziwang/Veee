@@ -148,7 +148,62 @@ impl Config {
 }
 
 /// 官方客户端 macId = "m" + IOPlatformUUID（去掉横线，小写）
+#[cfg(target_os = "linux")]
+fn platform_uuid() -> Option<String> {
+    for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            let id: String = text
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect::<String>()
+                .to_lowercase();
+            if id.len() >= 32 {
+                return Some(id[..32].to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn platform_uuid() -> Option<String> {
+    let out = Command::new("reg")
+        .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    for line in s.lines() {
+        if line.contains("MachineGuid") {
+            let val = line.split_whitespace().last()?;
+            let id: String = val
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect::<String>()
+                .to_lowercase();
+            if id.len() >= 32 {
+                return Some(id[..32].to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn platform_uuid() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn platform_uuid() -> Option<String> {
+    None
+}
+
 pub fn detect_device_id() -> String {
+    #[cfg(target_os = "macos")]
     if let Ok(out) = Command::new("ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
         .output()
@@ -165,6 +220,9 @@ pub fn detect_device_id() -> String {
                 }
             }
         }
+    }
+    if let Some(uuid) = platform_uuid() {
+        return format!("m{uuid}");
     }
     // fallback：主机名哈希（极少走到）
     let host = hostname();

@@ -4,20 +4,20 @@ use crate::api::Api;
 use crate::config::Config;
 use crate::ipc::{self, Request, Response};
 use crate::proxy::SystemProxy;
-use crate::veee_kernel::{self, VeeeKernel};
+use crate::engine::{self, LocalProxyHandle, RuleInput, UpstreamProxy};
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 
 /// 规则库更新互斥锁（手动 `veee rules update` 与后台自动更新共用）
 static RULES_UPDATE_LOCK: Mutex<()> = Mutex::const_new(());
 
 struct State {
-    kernel: Option<VeeeKernel>,
+    engine: Option<LocalProxyHandle>,
     sysproxy: Option<SystemProxy>,
     conn: Option<Value>,
     http_port: u16,
@@ -28,7 +28,7 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
-            kernel: None,
+            engine: None,
             sysproxy: None,
             conn: None,
             http_port: 17890,
@@ -50,21 +50,17 @@ impl State {
 }
 
 pub async fn run() -> Result<()> {
-    let sock = ipc::socket_path();
-    if let Some(dir) = sock.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)
-        .with_context(|| format!("无法监听 {}", sock.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-    }
+    let listener = ipc::IpcListener::bind().await?;
+    #[cfg(not(windows))]
     eprintln!(
         "[daemon] listening on {} (pid {})",
-        sock.display(),
+        ipc::socket_path().display(),
+        std::process::id()
+    );
+    #[cfg(windows)]
+    eprintln!(
+        "[daemon] listening on 127.0.0.1:{} (pid {})",
+        ipc::IPC_PORT,
         std::process::id()
     );
 
@@ -127,14 +123,14 @@ pub async fn run() -> Result<()> {
                             let _ = crate::proxy::apply(hp, sp);
                         }
                     }
-                let dead = match s.kernel.as_mut() {
-                    Some(k) => !k.is_alive(),
+                let dead = match s.engine.as_ref() {
+                    Some(e) => !e.is_alive(),
                     None => false,
                 };
                 if !dead {
                     continue;
                 }
-                log("内核进程已退出，清理连接状态");
+                log("本地代理引擎已退出，清理连接状态");
                 let _ = disconnect(&mut s, false, false).await;
                 let should_reconnect = Config::load()
                     .map(|c| c.was_connected)
@@ -156,10 +152,10 @@ pub async fn run() -> Result<()> {
                         }
                     };
                     match res {
-                        Some(Ok(_)) => log("内核退出后自动重连成功"),
+                        Some(Ok(_)) => log("代理引擎退出后自动重连成功"),
                         Some(Err(e)) => {
-                            log(&format!("内核退出后自动重连失败: {e:#}"));
-                            spawn_reconnect_retry(st.clone(), "内核退出后");
+                            log(&format!("代理引擎退出后自动重连失败: {e:#}"));
+                            spawn_reconnect_retry(st.clone(), "代理引擎退出后");
                         }
                         None => {}
                     }
@@ -253,7 +249,7 @@ pub async fn run() -> Result<()> {
                 _ = hup.recv() => { eprintln!("[daemon] SIGHUP"); break; }
                 res = listener.accept() => {
                     match res {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
                             let st = state.clone();
                             tokio::spawn(async move {
                                 if let Err(e) = handle(stream, st).await {
@@ -261,8 +257,30 @@ pub async fn run() -> Result<()> {
                                 }
                             });
                         }
-                        Err(e) => eprintln!("[daemon] accept 失败: {e}"),
+                        Err(e) => {
+                            eprintln!("[daemon] accept 失败: {e}");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
                     }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        loop {
+            match listener.accept().await {
+                Ok(stream) => {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle(stream, st).await {
+                            eprintln!("[daemon] 处理请求失败: {e:#}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[daemon] accept 失败: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
         }
@@ -274,12 +292,12 @@ pub async fn run() -> Result<()> {
         // 退出清理不改变 was_connected，供重启后自动重连
         let _ = disconnect(&mut s, true, false).await;
     }
-    let _ = std::fs::remove_file(&sock);
+    listener.cleanup();
     Ok(())
 }
 
-async fn handle(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
-    let (r, mut w) = stream.into_split();
+async fn handle(stream: Box<dyn ipc::IpcStream>, state: Arc<Mutex<State>>) -> Result<()> {
+    let (r, mut w) = tokio::io::split(stream);
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
@@ -404,8 +422,18 @@ async fn update_rules(state: &Arc<Mutex<State>>, apply: bool) -> Result<Value> {
     }))
 }
 
+fn platform_os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
 async fn connect(state: &mut State, args: Value) -> Result<Value> {
-    if state.kernel.is_some() {
+    if state.engine.is_some() {
         let _ = disconnect(state, true, false).await;
     }
     let mut cfg = Config::load()?;
@@ -444,8 +472,30 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
     }
 
     let line = api.pick_line(line_sel.as_deref(), cfg.last_line).await?;
-    let node = api.link_begin(line.id, &cfg.model).await?;
-    let link_key = node.link_key.clone();
+    // 与浏览器扩展一致：linkNode 取节点列表 → linkStart 返回带 Basic 认证的 HTTPS 代理入口
+    let nodes = api
+        .pac_link_node(line.id, &cfg.model, platform_os_name(), &cfg.os_version)
+        .await?;
+    if nodes.is_empty() {
+        bail!("线路 {} 没有可用节点", line.display_name());
+    }
+    let speed_payload: Vec<Value> = nodes
+        .iter()
+        .map(|n| json!({ "ip": n.url, "cost": 200, "size": 5120 }))
+        .collect();
+    let speed = serde_json::to_string(&speed_payload)?;
+    let proxy_info = api.pac_link_start(&speed).await?;
+    if proxy_info.domain.is_empty() || proxy_info.port == 0 {
+        bail!("linkStart 未返回有效的代理入口");
+    }
+    let link_key = proxy_info.link_key.clone();
+    let auth = base64::engine::general_purpose::STANDARD
+        .encode(format!("{}:{}", proxy_info.username, proxy_info.password));
+    let upstream = UpstreamProxy {
+        host: proxy_info.domain.clone(),
+        port: proxy_info.port,
+        auth_header: format!("Basic {auth}"),
+    };
 
     let res: Result<Value> = async {
         let global = mode == "global";
@@ -471,6 +521,18 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
             .unwrap_or("")
             .to_string();
 
+        let pac_rule_domains = if global {
+            Vec::new()
+        } else {
+            match api.pac_rules().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[daemon] 扩展分流域名拉取失败: {e:#}");
+                    Vec::new()
+                }
+            }
+        };
+
         let rules = if cfg.rules_enabled {
             crate::rules::load_for_connect()
         } else {
@@ -485,26 +547,23 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
             );
         }
 
-        let vbin = veee_kernel::find_veee_kernel(None)?;
-        let mut k = VeeeKernel::start(&vbin).await?;
-        let ver = k.version().await.unwrap_or_default();
-        k.connect(veee_kernel::ConnectOptions {
-            node: &node,
-            global,
-            pac: pac.as_ref(),
+        let route_rules = engine::build_route_rules(RuleInput {
+            manual_direct: &cfg.direct_domains,
+            manual_proxy: &cfg.proxy_domains,
             api_host: &api_host,
-            extra_direct: &cfg.direct_domains,
-            extra_proxy: &cfg.proxy_domains,
+            pac: pac.as_ref(),
+            global,
             rules: rules.as_ref(),
-            socks_port: socks,
-            http_port: port,
-        })
-        .await?;
-        let st = k.status().await.unwrap_or(-1);
-        if st != 1 {
-            let _ = k.stop().await;
-            bail!("内核连接失败（状态 {st}）");
-        }
+            pac_rule_domains: &pac_rule_domains,
+        });
+        eprintln!(
+            "[daemon] 本地代理引擎启动：直连域名 {} / 代理域名 {}，上游 {}:{}",
+            route_rules.direct_domains.len(),
+            route_rules.proxy_domains.len(),
+            proxy_info.domain,
+            proxy_info.port
+        );
+        let handle = engine::start(port, socks, upstream, route_rules).await?;
 
         let sysproxy = match SystemProxy::set(port, socks) {
             Ok(p) => Some(p),
@@ -514,22 +573,21 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
             }
         };
 
-        state.kernel = Some(k);
+        state.engine = Some(handle);
         state.sysproxy = sysproxy;
         state.http_port = port;
         state.socks_port = socks;
         state.conn = Some(json!({
             "line_id": line.id,
             "line_name": line.display_name(),
-            "node": format!("{}:{}", node.server(), node.server_port()),
+            "node": format!("{}:{}", proxy_info.domain, proxy_info.port),
             "mode": if global { "global" } else { "smart" },
             "since": now_secs(),
-            "kernel_version": ver,
         }));
 
         // 记录最近使用的线路、模式和连接状态（供自动重连）
         cfg.last_line = Some(line.id);
-        cfg.last_link_key = Some(node.link_key.clone());
+        cfg.last_link_key = Some(link_key.clone());
         cfg.mix_port = Some(port);
         cfg.last_mode = Some(if global { "global".into() } else { "smart".into() });
         cfg.was_connected = true;
@@ -541,16 +599,15 @@ async fn connect(state: &mut State, args: Value) -> Result<Value> {
 
     if res.is_err() {
         // 连接失败时结束服务端会话，避免残留占用设备连接数
-        let _ = api.link_end(&link_key).await;
+        let _ = api.pac_link_end().await;
     }
     res
 }
 
 async fn disconnect(state: &mut State, notify_server: bool, user_requested: bool) -> Result<()> {
-    if let Some(k) = state.kernel.as_mut() {
-        let _ = k.stop().await;
+    if let Some(e) = state.engine.take() {
+        e.stop().await;
     }
-    state.kernel = None;
     if let Some(p) = state.sysproxy.as_mut() {
         p.clear();
     }
@@ -559,16 +616,16 @@ async fn disconnect(state: &mut State, notify_server: bool, user_requested: bool
 
     if notify_server
         && let Ok(cfg) = Config::load()
-            && let Some(key) = cfg.last_link_key.as_deref()
-                && !cfg.token.is_empty()
-                    && let Ok(api) = Api::new(
-                        &cfg.base_url,
-                        &cfg.device_id,
-                        &cfg.os_version,
-                        Some(cfg.token.clone()),
-                    ) {
-                        let _ = api.link_end(key).await;
-                    }
+            && !cfg.token.is_empty()
+                && let Ok(api) = Api::new(
+                    &cfg.base_url,
+                    &cfg.device_id,
+                    &cfg.os_version,
+                    Some(cfg.token.clone()),
+                )
+                {
+                    let _ = api.pac_link_end().await;
+                }
 
     // 用户主动断开 → 关闭自动重连；进程信号退出（更新/崩溃）→ 保留标记
     if user_requested
