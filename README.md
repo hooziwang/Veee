@@ -60,6 +60,9 @@ veee direct remove dmit.io
 # 批量应用仓库内的直连清单（direct-domains.txt，纯域名每行一个；含钉钉及常用服务域名）
 xargs veee direct add < direct-domains.txt
 
+# 批量应用仓库内的代理域名清单（proxy-domains.txt；当前含被 DNS 污染需走代理的 grsai.com）
+xargs veee proxy add < proxy-domains.txt
+
 # 手工代理域名（强制走代理，优先于公开规则库）
 veee proxy add example.com
 veee proxy list
